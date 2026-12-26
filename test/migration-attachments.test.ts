@@ -95,6 +95,7 @@ describe('migration 0002_message_attachments', () => {
   it('legacy messages serialize with attachments: [] and artifact meta intact', () => {
     const base: MessageRow = {
       seq: 1,
+      channel_seq: 1,
       id: 'msg_legacy01',
       channel_id: 'general',
       sender_id: 'owner',

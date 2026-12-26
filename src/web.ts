@@ -227,6 +227,13 @@ export function renderAppHtml(): string {
     return d.toLocaleString('ja-JP', { hour12: false });
   }
   function shortId(id){ return String(id || '').slice(0, 14); }
+  // Human-facing number: per-channel sequence starting at 1. m.seq is the
+  // internal global backbone (cursors/acks) and is never shown.
+  function dispNo(m){ return (m && m.channel_seq != null) ? m.channel_seq : (m ? m.seq : '?'); }
+  function refNo(id){
+    var hit = (state.messages || []).find(function(x){ return x.id === id; });
+    return hit ? ('#' + dispNo(hit)) : shortId(id);
+  }
   // Internal agent ids stay muse-mac / muse-oppo / muse-x (tokens, hooks and
   // stored assignees depend on them); every visible label uses the real names.
   var DISPLAY_NAMES = { 'muse-mac': 'MacMuse', 'muse-oppo': 'OPPOMuse', 'muse-x': 'XMuse' };
@@ -622,10 +629,10 @@ export function renderAppHtml(): string {
   }
   function renderMessage(m){
     var h = '<div class="msg t-' + esc(m.type) + '" style="--sender:' + senderColor(m.sender_id) + '" data-msg-id="' + esc(m.id) + '">';
-    h += '<div class="mhead"><span class="seq">#' + m.seq + '</span><span class="badge">' + esc(m.type) + '</span>';
+    h += '<div class="mhead"><span class="seq">#' + dispNo(m) + '</span><span class="badge">' + esc(m.type) + '</span>';
     if (m.priority > 0) h += '<span class="badge prio p' + m.priority + '">P' + m.priority + '</span>';
     h += '<span class="sender">' + esc(displayName(m.sender_id)) + '</span><span>' + esc(fmtDateTime(m.created_at)) + '</span>';
-    if (m.thread_id) h += '<span class="badge">thread ' + esc(shortId(m.thread_id)) + '</span>';
+    if (m.thread_id) h += '<span class="badge">thread ' + esc(refNo(m.thread_id)) + '</span>';
     h += '</div>';
     if (m.body) h += '<div class="mbody">' + esc(m.body) + '</div>';
     var details = [];
@@ -668,8 +675,8 @@ export function renderAppHtml(): string {
       h += '</div>';
     }
     if (m.meta && m.meta.copied) h += '<div class="copied">写した印: <code>' + esc(m.meta.copied.ref) + '</code> by ' + esc(displayName(m.meta.copied.by)) + ' @ ' + esc(fmtDateTime(m.meta.copied.at)) + '</div>';
-    if (m.meta && m.meta.promoted_to) h += '<div class="copied">decisionへ昇格済: <code>' + esc(shortId(m.meta.promoted_to)) + '</code></div>';
-    if (m.meta && m.meta.source_id) h += '<div class="copied">source: <code>' + esc(shortId(m.meta.source_id)) + '</code></div>';
+    if (m.meta && m.meta.promoted_to) h += '<div class="copied">decisionへ昇格済: <code>' + esc(refNo(m.meta.promoted_to)) + '</code></div>';
+    if (m.meta && m.meta.source_id) h += '<div class="copied">source: <code>' + esc(refNo(m.meta.source_id)) + '</code></div>';
     var acks = m.acks || [];
     if (acks.length) {
       h += '<div class="acks">' + acks.map(function(a){
@@ -694,7 +701,7 @@ export function renderAppHtml(): string {
     return h;
   }
   function renderThreadCtx(){
-    var label = state.threadRoot ? ('thread ' + shortId(state.threadRoot)) : '';
+    var label = state.threadRoot ? ('thread ' + refNo(state.threadRoot)) : '';
     $('threadCtx').innerHTML = state.threadRoot ? ('<span>' + esc(label) + '</span> <button type="button" data-action="clearThread">解除</button>') : '';
     $('threadCtxHead').innerHTML = state.threadRoot ? ('<span>スレッド表示中: ' + esc(label) + '</span> <button type="button" data-action="clearThread">全表示に戻る</button>') : '';
   }
@@ -855,7 +862,7 @@ export function renderAppHtml(): string {
     if (!pend.length) { $('pendingList').innerHTML = '<div class="muted">なし</div>'; return; }
     $('pendingList').innerHTML = pend.map(function(p){
       return '<div class="pendingCard">' +
-        '<div><b>' + esc(displayName(p.sender_id)) + '</b> [' + esc(p.channel_id) + '] ' + esc(fmtDateTime(p.created_at)) + '</div>' +
+        '<div><b>#' + dispNo(p) + '</b> <b>' + esc(displayName(p.sender_id)) + '</b> [' + esc(p.channel_id) + '] ' + esc(fmtDateTime(p.created_at)) + '</div>' +
         '<div class="pbody">' + esc(p.body) + '</div>' +
         '<input class="noteInput" data-note-for="' + esc(p.id) + '" placeholder="note (任意)">' +
         '<div><button data-action="approve" data-id="' + esc(p.id) + '">承認</button> ' +
@@ -876,7 +883,7 @@ export function renderAppHtml(): string {
       if (!ms.length) { $('searchResults').innerHTML = '<div class="muted">ヒットなし</div>'; return; }
       $('searchResults').innerHTML = ms.map(function(m){
         return '<div class="searchHit"><button data-action="jump" data-channel="' + esc(m.channel_id) + '" data-root="' + esc(m.thread_id || m.id) + '">開く</button> ' +
-          '<b>#' + m.seq + '</b> [' + esc(m.channel_id) + '] ' + esc(m.type) + ' from ' + esc(displayName(m.sender_id)) + ' — ' + esc(m.snippet || m.body) + '</div>';
+          '<b>#' + dispNo(m) + '</b> [' + esc(m.channel_id) + '] ' + esc(m.type) + ' from ' + esc(displayName(m.sender_id)) + ' — ' + esc(m.snippet || m.body) + '</div>';
       }).join('');
     } catch (e) { window.alert(e.message); }
   }

@@ -98,6 +98,7 @@ export function serializeMessage(row: MessageRow, acks: AckRow[] = []) {
   return {
     id: row.id,
     seq: row.seq,
+    channel_seq: row.channel_seq ?? null,
     channel_id: row.channel_id,
     sender_id: row.sender_id,
     type: row.type,
@@ -308,8 +309,12 @@ export async function insertMessageIfNew(
 ): Promise<{ inserted: boolean; row: MessageRow }> {
   const res = await db
     .prepare(
-      `INSERT INTO messages (id, channel_id, sender_id, type, priority, thread_id, body, assignee_id, task_status, approval_status, idempotency_key, meta, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      // channel_seq is assigned inside the same statement (channel max+1),
+      // so concurrent inserts cannot take the same per-channel number; the
+      // unique (channel_id, channel_seq) index is the backstop.
+      `INSERT INTO messages (id, channel_id, sender_id, type, priority, thread_id, body, assignee_id, task_status, approval_status, idempotency_key, meta, created_at, channel_seq)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+              (SELECT COALESCE(MAX(channel_seq), 0) + 1 FROM messages WHERE channel_id = ?)
        ON CONFLICT(sender_id, idempotency_key) DO NOTHING`,
     )
     .bind(
@@ -326,6 +331,7 @@ export async function insertMessageIfNew(
       input.idempotency_key,
       input.meta,
       input.created_at,
+      input.channel_id,
     )
     .run();
   const changed = Number(res.meta?.changes ?? 0) > 0;

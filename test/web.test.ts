@@ -124,4 +124,11 @@ describe("sidebar hide + feed load recovery", () => {
     expect(html).toContain("自動で再試行します");
     expect(html).toContain("メッセージなし");
   });
+
+  it("shows per-channel numbers, never the global seq", () => {
+    expect(html).toContain("function dispNo(m)");
+    expect(html).toContain("m.channel_seq != null");
+    expect(html).toContain("#' + dispNo(m)");
+    expect(html).not.toContain("#' + m.seq");
+  });
 });

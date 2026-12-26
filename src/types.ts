@@ -38,6 +38,7 @@ export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
 
 export interface MessageRow {
   seq: number;
+  channel_seq: number | null;
   id: string;
   channel_id: string;
   sender_id: string;

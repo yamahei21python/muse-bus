@@ -164,6 +164,7 @@ function printMessageSummary(m) {
     ok: true,
     id: m.id,
     seq: m.seq,
+    channel_seq: m.channel_seq ?? null,
     channel_id: m.channel_id,
     type: m.type,
     deduplicated: m.deduplicated,
@@ -188,7 +189,7 @@ async function cmdInbox(cfg, flags) {
   }
   const ackLine = (acks) => acks.map((a) => `${a.agent_id}=${a.state}${a.note ? `(${a.note})` : ''}`).join(', ');
   for (const m of msgs) {
-    const head = [`#${m.seq}`, `[${m.channel_id}]`, m.type, `p${m.priority}`, `from=${m.sender_id}`, `id=${m.id}`];
+    const head = [`#${m.channel_seq ?? m.seq}`, `[${m.channel_id}]`, m.type, `p${m.priority}`, `from=${m.sender_id}`, `id=${m.id}`];
     if (m.assignee_id) head.push(`assignee=${m.assignee_id}`);
     if (m.thread_id) head.push(`thread=${m.thread_id}`);
     if (m.pointer) head.push(`pointer=${m.pointer}`);
@@ -202,9 +203,9 @@ async function cmdInbox(cfg, flags) {
   }
   for (const e of events) {
     const m = e.message;
-    let line = `UPDATE #${e.seq} reason=${e.reason} message_id=${e.message_id}`;
+    let line = `UPDATE reason=${e.reason} message_id=${e.message_id}`;
     if (m) {
-      line += ` [#${m.seq} ${m.channel_id}] ${m.type} from=${m.sender_id}`;
+      line += ` [#${m.channel_seq ?? m.seq} ${m.channel_id}] ${m.type} from=${m.sender_id}`;
       if (m.task_status) line += ` task=${m.task_status}`;
       if (m.approval_status) line += ` approval=${m.approval_status}`;
     }
@@ -254,6 +255,7 @@ async function cmdSend(cfg, flags) {
     ok: true,
     id: m.id,
     seq: m.seq,
+    channel_seq: m.channel_seq ?? null,
     channel_id: m.channel_id,
     type: m.type,
     deduplicated: !!res.deduplicated,
@@ -304,7 +306,7 @@ async function cmdSearch(cfg, positional, flags) {
   if (flags.limit) path += `&limit=${encodeURIComponent(flags.limit)}`;
   const res = await request(cfg, 'GET', path);
   for (const m of res.messages || []) {
-    console.log(`#${m.seq} [${m.channel_id}] ${m.type} from=${m.sender_id} id=${m.id} — ${m.snippet || m.body}`);
+    console.log(`#${m.channel_seq ?? m.seq} [${m.channel_id}] ${m.type} from=${m.sender_id} id=${m.id} — ${m.snippet || m.body}`);
   }
   if (!(res.messages || []).length) console.log('no matches');
 }

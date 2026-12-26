@@ -35,6 +35,9 @@ CREATE INDEX IF NOT EXISTS idx_channel_members_agent ON channel_members (agent_i
 
 CREATE TABLE IF NOT EXISTS messages (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  -- Human-facing per-channel number (#1, #2, ... in each channel).
+  -- seq above stays the internal global backbone (cursors/acks/threads).
+  channel_seq INTEGER,
   id TEXT NOT NULL UNIQUE,
   channel_id TEXT NOT NULL REFERENCES channels(id),
   sender_id TEXT NOT NULL REFERENCES agents(id),
@@ -56,6 +59,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages (channel_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_channel_channel_seq ON messages (channel_id, channel_seq);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (thread_id, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_assignee ON messages (assignee_id, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_type ON messages (type, seq);
@@ -172,6 +176,19 @@ END;
 CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF body ON messages BEGIN
   DELETE FROM messages_fts WHERE rowid = new.seq;
   INSERT INTO messages_fts (rowid, message_id, body) VALUES (new.seq, new.id, new.body);
+END;
+
+-- Safety net: number any insert that did not set channel_seq explicitly.
+CREATE TRIGGER IF NOT EXISTS messages_channel_seq_ai
+AFTER INSERT ON messages
+WHEN new.channel_seq IS NULL
+BEGIN
+  UPDATE messages
+  SET channel_seq = (
+    SELECT COALESCE(MAX(channel_seq), 0) + 1 FROM messages
+    WHERE channel_id = new.channel_id
+  )
+  WHERE seq = new.seq;
 END;
 
 -- Seed: owner actor + default channels + stop switch
