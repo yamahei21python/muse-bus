@@ -33,6 +33,14 @@ import {
 } from './validate';
 import { renderAppHtml } from './web';
 import { buildChannelExportJson, buildChannelExportMarkdown } from './export';
+import {
+  ROUTING_CHOICES,
+  ROUTING_RULE_VERSION,
+  computeRoutingOutcome,
+  isRoutingTarget,
+  summarizeRouting,
+  validateRoutingInput,
+} from './routing';
 
 export { Channel } from './channel';
 
@@ -318,7 +326,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === '/api/messages' && method === 'GET') return listMessagesRoute(env, url, auth);
   if (path === '/api/messages' && method === 'POST') return createMessageRoute(request, env, auth);
 
-  const msgMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})(?:\/(ack|task|assign|copied|promote))?$/.exec(path);
+  const msgMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})(?:\/(ack|task|assign|copied|promote|routing|routing-context))?$/.exec(path);
   if (msgMatch) {
     const messageId = msgMatch[1];
     const action = msgMatch[2] ?? null;
@@ -334,6 +342,9 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (action === 'assign' && method === 'POST') return assignRoute(request, env, auth, messageId);
     if (action === 'copied' && method === 'POST') return copiedRoute(request, env, auth, messageId);
     if (action === 'promote' && method === 'POST') return promoteRoute(request, env, auth, messageId);
+    if (action === 'routing' && method === 'POST') return routingRecordRoute(request, env, auth, messageId);
+    if (action === 'routing' && method === 'GET') return routingGetRoute(env, auth, messageId);
+    if (action === 'routing-context' && method === 'GET') return routingContextRoute(env, auth, messageId);
     if (!action && method === 'DELETE') return deleteRoute(env, auth, messageId);
   }
 
@@ -346,6 +357,7 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   // --- signal / heartbeat / events ---
   if (path === '/api/signal' && method === 'GET') return signalRoute(env, auth);
+  if (path === '/api/routing' && method === 'GET') return routingListRoute(env, url, auth);
   if (path === '/api/heartbeat' && method === 'POST') return heartbeatRoute(request, env, auth);
   if (path === '/api/events' && method === 'GET') return eventsRoute(env, url, auth);
   if (path === '/api/events/seen' && method === 'POST') return eventsSeenRoute(request, env, auth);
@@ -1076,6 +1088,167 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
     ok: true,
     message_id: messageId,
     ack: ackRow ? db.serializeAck(ackRow) : null,
+  });
+}
+
+// --- Gemini Decision shadow routing ---
+// Shadow mode: judgments are recorded for accuracy measurement only.
+// Signal / wake / required-ack behaviour is deliberately untouched; the
+// switch to "only the assignee wakes" is a separate owner decision after
+// the shadow record is reviewed (decisions seq279).
+
+async function routingContextRoute(env: Env, auth: Auth, messageId: string): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'routing context is for agent tokens', 403);
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  const denied = await messageChannelAccessError(env, auth, msg.channel_id);
+  if (denied) return denied;
+  if (!isRoutingTarget(msg)) {
+    return fail('routing_not_applicable', 'only owner posts and tasks are shadow-routed', 400);
+  }
+  const existing = await db.getRoutingDecision(env.DB, messageId);
+  const channel = await db.getChannel(env.DB, msg.channel_id);
+  const context = await db.listChannelMessagesBefore(env.DB, msg.channel_id, msg.seq, 10);
+  // Thread root first when the target is a reply and the root is not
+  // already in the preceding-10 window (topic may have moved since).
+  let root: MessageRow | null = null;
+  if (msg.thread_id && msg.thread_id !== msg.id && !context.some((m) => m.id === msg.thread_id)) {
+    root = await db.getMessage(env.DB, msg.thread_id);
+    if (root && (root.deleted_at || root.channel_id !== msg.channel_id)) root = null;
+  }
+  const [agents, statuses, working] = await Promise.all([
+    db.listAgents(env.DB),
+    db.listAgentStatuses(env.DB),
+    db.countWorkingAcksByAgent(env.DB),
+  ]);
+  const statusByAgent = new Map(statuses.map((st) => [st.agent_id, st]));
+  const brief = (m: MessageRow) => ({
+    seq: m.seq,
+    sender_id: m.sender_id,
+    type: m.type,
+    body: m.body,
+    created_at: m.created_at,
+  });
+  return json({
+    ok: true,
+    mode: 'shadow',
+    rule_version: ROUTING_RULE_VERSION,
+    choices: [...ROUTING_CHOICES],
+    already_judged: existing ? db.serializeRoutingDecision(existing) : null,
+    channel: channel ? { id: channel.id, topic: channel.topic } : { id: msg.channel_id, topic: '' },
+    message: brief(msg),
+    thread_root: root ? brief(root) : null,
+    context: context.map(brief),
+    agents: agents
+      .filter((a) => a.role === 'muse' && !a.revoked_at)
+      .map((a) => {
+        const st = statusByAgent.get(a.id);
+        // Spare-capacity arithmetic stays server-side (seq197): remaining%
+        // divided by days to reset (floor 0.5 day); MacMuse effective x0.7.
+        // Usage older than 6h is stale and reported as unknown (seq264).
+        const reportedAt = st?.usage_reported_at ? Date.parse(st.usage_reported_at) : NaN;
+        const stale = !Number.isFinite(reportedAt) || Date.now() - reportedAt > 6 * 60 * 60 * 1000;
+        const used = stale ? null : (st?.usage_weekly_used_pct ?? null);
+        const remaining = used === null ? null : Math.max(0, 100 - used);
+        const resetAt = st?.usage_reset_at ? Date.parse(st.usage_reset_at) : NaN;
+        const daysToReset = Number.isFinite(resetAt)
+          ? Math.max(0.5, (resetAt - Date.now()) / (24 * 60 * 60 * 1000))
+          : null;
+        const spare = remaining !== null && daysToReset !== null ? remaining / daysToReset : null;
+        return {
+          id: a.id,
+          weekly_used_pct: used,
+          remaining_pct: remaining,
+          usage_reset_at: st?.usage_reset_at ?? null,
+          usage_reported_at: st?.usage_reported_at ?? null,
+          usage_stale: stale,
+          spare_score: spare,
+          effective_spare_score: spare === null ? null : (a.id === 'muse-mac' ? spare * 0.7 : spare),
+          working_count: working[a.id] ?? 0,
+        };
+      }),
+  });
+}
+
+async function routingRecordRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'routing judgments must come from an agent token', 403);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const validated = validateRoutingInput(body);
+  if (!validated.ok) return fail('validation_failed', 'invalid routing judgment', 400, { errors: validated.errors });
+
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  const denied = await messageChannelAccessError(env, auth, msg.channel_id);
+  if (denied) return denied;
+  if (!isRoutingTarget(msg)) {
+    return fail('routing_not_applicable', 'only owner posts and tasks are shadow-routed', 400);
+  }
+  if (msg.sender_id === auth.actor) return fail('cannot_route_own_message', 'cannot judge your own message', 400);
+
+  const outcome = computeRoutingOutcome(validated.value.probabilities, validated.value.confidence);
+  const now = db.nowIso();
+  const recorded = await db.insertRoutingDecisionIfNew(env.DB, {
+    message_id: messageId,
+    judged_by: auth.actor,
+    model: validated.value.model,
+    rule_version: validated.value.rule_version,
+    choice: outcome.choice,
+    probabilities: JSON.stringify(validated.value.probabilities),
+    confidence: validated.value.confidence,
+    margin: outcome.margin,
+    fallback: outcome.fallback ? 1 : 0,
+    context_from_seq: validated.value.context_from_seq,
+    context_to_seq: validated.value.context_to_seq,
+    created_at: now,
+  });
+  const stored = await db.getRoutingDecision(env.DB, messageId);
+  if (recorded) {
+    await db.audit(env.DB, auth.actor, 'routing.shadow', {
+      id: messageId, choice: outcome.choice, fallback: outcome.fallback,
+    }, now);
+  }
+  return json({
+    ok: true,
+    recorded,
+    routing: stored ? db.serializeRoutingDecision(stored) : null,
+  }, recorded ? 201 : 200);
+}
+
+async function routingGetRoute(env: Env, auth: Auth, messageId: string): Promise<Response> {
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  const denied = await messageChannelAccessError(env, auth, msg.channel_id);
+  if (denied) return denied;
+  const row = await db.getRoutingDecision(env.DB, messageId);
+  return json({ ok: true, routing: row ? db.serializeRoutingDecision(row) : null });
+}
+
+async function routingListRoute(env: Env, url: URL, auth: Auth): Promise<Response> {
+  const limit = clampInt(parseNonNegInt(url.searchParams.get('limit'), 100), 1, 500, 100);
+  const rows = await db.listRoutingDecisions(env.DB, limit);
+  // Invite-channel judgments are hidden from non-member agents.
+  const visible: typeof rows = [];
+  for (const row of rows) {
+    if (auth.kind === 'owner' || !(await messageChannelAccessError(env, auth, row.channel_id))) {
+      visible.push(row);
+    }
+  }
+  return json({
+    ok: true,
+    mode: 'shadow',
+    stats: summarizeRouting(visible.map((r) => ({
+      choice: r.choice,
+      confidence: r.confidence,
+      fallback: r.fallback !== 0,
+      actual_agent: r.actual_agent,
+    }))),
+    routing: visible.map((r) => ({
+      ...db.serializeRoutingDecision(r),
+      message_seq: r.message_seq,
+      channel_id: r.channel_id,
+      actual_agent: r.actual_agent,
+    })),
   });
 }
 

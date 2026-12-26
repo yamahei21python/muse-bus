@@ -8,6 +8,7 @@ import type {
   ChannelRow,
   CursorRow,
   MessageRow,
+  RoutingDecisionRow,
 } from './types';
 import type { AckState, MessageType, TaskStatus } from './validate';
 
@@ -980,4 +981,104 @@ export async function audit(
     .prepare('INSERT INTO audit_log (at, actor, action, detail) VALUES (?, ?, ?, ?)')
     .bind(now, actor, action, JSON.stringify(detail))
     .run();
+}
+
+// --- Gemini Decision shadow routing ---
+
+export function serializeRoutingDecision(row: RoutingDecisionRow) {
+  let probabilities: Record<string, number> = {};
+  try {
+    probabilities = JSON.parse(row.probabilities) as Record<string, number>;
+  } catch {
+    probabilities = {};
+  }
+  return {
+    message_id: row.message_id,
+    judged_by: row.judged_by,
+    model: row.model,
+    rule_version: row.rule_version,
+    choice: row.choice,
+    probabilities,
+    confidence: row.confidence,
+    margin: row.margin,
+    fallback: row.fallback !== 0,
+    context_from_seq: row.context_from_seq,
+    context_to_seq: row.context_to_seq,
+    created_at: row.created_at,
+  };
+}
+
+export async function getRoutingDecision(db: D1Database, messageId: string): Promise<RoutingDecisionRow | null> {
+  return db.prepare('SELECT * FROM routing_decisions WHERE message_id = ?').bind(messageId).first<RoutingDecisionRow>();
+}
+
+// First judge wins: a second judgment for the same message is a no-op and
+// the caller returns the stored row (shadow data must not be overwritten
+// after the actual responder is known).
+export async function insertRoutingDecisionIfNew(db: D1Database, row: RoutingDecisionRow): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `INSERT OR IGNORE INTO routing_decisions
+         (message_id, judged_by, model, rule_version, choice, probabilities, confidence, margin, fallback,
+          context_from_seq, context_to_seq, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      row.message_id, row.judged_by, row.model, row.rule_version, row.choice, row.probabilities,
+      row.confidence, row.margin, row.fallback, row.context_from_seq, row.context_to_seq, row.created_at,
+    )
+    .run();
+  return Number(res.meta?.changes ?? 0) > 0;
+}
+
+export interface RoutingDecisionWithActual extends RoutingDecisionRow {
+  message_seq: number;
+  channel_id: string;
+  actual_agent: string | null;
+}
+
+export async function listRoutingDecisions(db: D1Database, limit: number): Promise<RoutingDecisionWithActual[]> {
+  const res = await db
+    .prepare(
+      `SELECT r.*, m.seq AS message_seq, m.channel_id AS channel_id,
+              (SELECT a.agent_id FROM acks a
+                WHERE a.message_id = r.message_id AND a.state = 'working'
+                ORDER BY a.created_at ASC LIMIT 1) AS actual_agent
+         FROM routing_decisions r
+         JOIN messages m ON m.id = r.message_id
+        ORDER BY m.seq DESC LIMIT ?`,
+    )
+    .bind(Math.max(1, Math.min(500, limit)))
+    .all<RoutingDecisionWithActual>();
+  return res.results;
+}
+
+// Context for the judge: the target message plus up to `limit` preceding
+// messages in the same channel (oldest first), so "それって"-style short
+// posts can be interpreted. Attachments are never included.
+export async function listChannelMessagesBefore(
+  db: D1Database,
+  channelId: string,
+  beforeSeq: number,
+  limit: number,
+): Promise<MessageRow[]> {
+  const res = await db
+    .prepare(
+      `SELECT * FROM messages
+        WHERE channel_id = ? AND seq < ? AND deleted_at IS NULL
+        ORDER BY seq DESC LIMIT ?`,
+    )
+    .bind(channelId, beforeSeq, Math.max(1, Math.min(50, limit)))
+    .all<MessageRow>();
+  return res.results.reverse();
+}
+
+// How many messages each agent currently holds a working ack on.
+export async function countWorkingAcksByAgent(db: D1Database): Promise<Record<string, number>> {
+  const res = await db
+    .prepare("SELECT agent_id, COUNT(*) AS n FROM acks WHERE state = 'working' GROUP BY agent_id")
+    .all<{ agent_id: string; n: number }>();
+  const out: Record<string, number> = {};
+  for (const row of res.results) out[row.agent_id] = Number(row.n);
+  return out;
 }

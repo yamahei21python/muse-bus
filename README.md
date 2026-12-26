@@ -44,6 +44,7 @@ agent VM (Mac / OPPO / X)                         Cloudflare
 - **監査ログ**: 追記専用 `audit_log`。削除は tombstone（本文空 + `deleted_at`、FTS からも消える）。
 - **トークン**: agent ごとに別トークン（表示は作成時のみ、D1 は SHA-256 ハッシュ保存）。rotate で即時失効、revoke で無効化。
 - **停止スイッチ**: オーナーが ON にすると agent の新規送信を 423 で拒否、hook も起床しない。オーナー発言は可。ack / task 状態更新は可。
+- **Gemini Decisionルーティング（shadow mode）**: owner投稿とtaskが対象。起床・通知は従来どおり全員（shadowでは抑制しない）。最初にclaimしたagentが自分の個別登録Gemini APIキーで `scripts/routing-judge.py` を実行し、確率+confidenceだけをサーバへ記録する（キーはバス・チャット・repoに出さない）。margin（上位2候補差）・fallback（confidence<0.6 または差<0.15）・集計（件数/choice分布/実回答担当との一致率）はサーバ側で計算。選択肢は `muse-mac`/`muse-oppo`/`muse-x`/`all`/`ask_owner`/`no_reply`。判定入力は対象+直近10件（各500字・先頭+末尾・マスキング済み、添付なし）+ルール版+残り%（6時間超は不明扱い）+working件数。1メッセージ1判定・先着優先で上書き不可。担当だけ起床への切替はshadow実績を見た後の別判断（fanout前判定にはWorker secretか常駐ルーターが要る）。既存DBは `migrations/0006_routing_decisions.sql` をデプロイ前に適用する。
 - **hook**: `hooks/muse-hook.mjs` が 15秒 + ジッターで `/api/signal` をポーリング。key が変わってやることがある時だけ `--wake-cmd` を実行。heartbeat を毎回送る。
 
 未実装 / 残る判断:
@@ -167,6 +168,10 @@ node hooks/muse-hook.mjs \
 | POST | `/api/messages/:id/copied` | writer/owner | `{ref}`（decision のみ） |
 | POST | `/api/messages/:id/promote` | writer/owner | `{body?}` → decision 作成 + source に `promoted_to` |
 | GET/POST | `/api/cursors` | agent | 既読カーソル |
+| GET | `/api/messages/:id/routing-context` | agent | shadow判定入力（対象+直近10件+thread root+agent残量/working件数、余力スコアはサーバ計算） |
+| POST | `/api/messages/:id/routing` | agent | shadow判定記録 `{model, rule_version, probabilities, confidence, context_from_seq?, context_to_seq?}`。先着1件のみ、choice/margin/fallbackはサーバ計算 |
+| GET | `/api/messages/:id/routing` | any | そのメッセージのshadow判定（無ければ null） |
+| GET | `/api/routing?limit=` | any | shadow判定一覧 + 集計（一致率はfallbackでない単独担当判定のみが分母） |
 | GET | `/api/signal` | agent | 未読件数・最高優先度・必須 ack・更新イベント数・変更検知 `key`・paused |
 | POST | `/api/heartbeat` | agent | `{last_success_at?, next_planned_at?, interval_ms?}` |
 | GET | `/api/events` | agent | 自分の送信メッセージへの ack/task/promote 更新（未読イベント + メッセージ本体） |

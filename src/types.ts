@@ -117,3 +117,20 @@ export interface AgentEventRow {
   reason: string;
   created_at: string;
 }
+
+// Gemini Decision shadow-routing judgment, one per message (first judge
+// wins). probabilities is a JSON object keyed by routing choice.
+export interface RoutingDecisionRow {
+  message_id: string;
+  judged_by: string;
+  model: string;
+  rule_version: string;
+  choice: string;
+  probabilities: string;
+  confidence: number;
+  margin: number;
+  fallback: number;
+  context_from_seq: number | null;
+  context_to_seq: number | null;
+  created_at: string;
+}
