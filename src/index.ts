@@ -681,6 +681,23 @@ async function listMessagesRoute(env: Env, url: URL, auth: Auth): Promise<Respon
       channelId = channel;
     }
     const rows = await db.listUnreadMessages(env.DB, auth.actor, { channelId, limit });
+    // Fetching unread IS reading: advance the cursor server-side and push the
+    // read receipt over WebSocket, so 既読 does not depend on the agent
+    // remembering a separate cursor POST. (Signal polling alone never marks
+    // read; only actually fetching the messages does.)
+    const maxByChannel = new Map<string, number>();
+    for (const r of rows) {
+      if (r.seq > (maxByChannel.get(r.channel_id) ?? 0)) maxByChannel.set(r.channel_id, r.seq);
+    }
+    const now = db.nowIso();
+    for (const [ch, maxSeq] of maxByChannel) {
+      const current = await db.getCursor(env.DB, auth.actor, ch);
+      const next = advanceCursor(current?.last_seq ?? 0, maxSeq);
+      if (next > (current?.last_seq ?? 0)) {
+        await db.advanceCursorRow(env.DB, { agentId: auth.actor, channelId: ch, lastSeq: next, now });
+        await publish(env, ch, { kind: 'read', agent_id: auth.actor, channel_id: ch, last_seq: next });
+      }
+    }
     return json({ ok: true, messages: await withAcks(env, rows) });
   }
 
@@ -1163,6 +1180,11 @@ async function cursorRoute(request: Request, env: Env, auth: Auth): Promise<Resp
   const next = advanceCursor(current?.last_seq ?? 0, clamped);
   const now = db.nowIso();
   const cursor = await db.advanceCursorRow(env.DB, { agentId: auth.actor, channelId, lastSeq: next, now });
+  // Read receipts ride the same WebSocket fanout as messages, so the owner UI
+  // shows 既読 the moment an agent advances its cursor (no status polling lag).
+  if (next > (current?.last_seq ?? 0)) {
+    await publish(env, channelId, { kind: 'read', agent_id: auth.actor, channel_id: channelId, last_seq: next });
+  }
   return json({ ok: true, cursor });
 }
 
@@ -1201,6 +1223,32 @@ async function heartbeatRoute(request: Request, env: Env, auth: Auth): Promise<R
     }
   }
 
+  // Optional weekly-usage report piggybacked on the heartbeat (the hook
+  // parses `subscription-status status` locally; no model tokens spent).
+  // Absent/invalid fields keep the previously reported values.
+  let usageWeeklyUsedPct = prev?.usage_weekly_used_pct ?? null;
+  let usageResetAt = prev?.usage_reset_at ?? null;
+  let usageExtraText = prev?.usage_extra_text ?? null;
+  let usageReportedAt = prev?.usage_reported_at ?? null;
+  const usage = body.usage;
+  if (usage && typeof usage === 'object' && !Array.isArray(usage)) {
+    const u = usage as Record<string, unknown>;
+    if (typeof u.weekly_used_pct === 'number' && Number.isFinite(u.weekly_used_pct)) {
+      usageWeeklyUsedPct = Math.max(0, Math.min(100, u.weekly_used_pct));
+      usageReportedAt = now;
+      if (typeof u.reset_at === 'string') {
+        const t = Date.parse(u.reset_at);
+        usageResetAt = Number.isFinite(t) ? new Date(t).toISOString() : null;
+      }
+      usageExtraText =
+        typeof u.extra_text === 'string' && u.extra_text.trim() ? u.extra_text.trim().slice(0, 100) : null;
+      if (typeof u.reported_at === 'string') {
+        const t = Date.parse(u.reported_at);
+        if (Number.isFinite(t)) usageReportedAt = new Date(Math.min(t, nowMs)).toISOString();
+      }
+    }
+  }
+
   await db.upsertAgentStatus(env.DB, {
     agentId: auth.actor,
     lastSuccessAt,
@@ -1208,6 +1256,10 @@ async function heartbeatRoute(request: Request, env: Env, auth: Auth): Promise<R
     intervalMs,
     maxLagMs,
     now,
+    usageWeeklyUsedPct,
+    usageResetAt,
+    usageExtraText,
+    usageReportedAt,
   });
 
   const paused = await db.isPaused(env.DB);

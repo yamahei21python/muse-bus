@@ -173,7 +173,6 @@ async function main() {
   if (wsHandle) {
     const pushed = await waitFor(() => wsHandle.events.find((e) => e.kind === 'message' && e.message && e.message.id === discussId));
     check('websocket receives live message', !!pushed);
-    wsHandle.ws.close();
   }
 
   // --- signal / unread / cursor ---
@@ -186,6 +185,12 @@ async function main() {
   const unreadOpp = await call('GET', '/api/messages?unread=1&limit=50', { token: OPPO });
   const unreadIds = ((unreadOpp.json && unreadOpp.json.messages) || []).map((m) => m.id);
   check('unread endpoint includes discuss', unreadOpp.status === 200 && unreadIds.includes(discussId));
+  const sigOppAuto = await call('GET', '/api/signal', { token: OPPO });
+  check(
+    'unread fetch auto-advances cursor (systemic read receipt)',
+    sigOppAuto.status === 200 && sigOppAuto.json.channels.find((c) => c.channel_id === channelId).unread === 0,
+    sigOppAuto.json,
+  );
   await call('POST', '/api/cursors', { token: OPPO, body: { channel_id: channelId, last_seq: m1.json.message.seq } });
   const sigOpp1 = await call('GET', '/api/signal', { token: OPPO });
   check(
@@ -198,6 +203,17 @@ async function main() {
   const oppoCursor = ((statusCursors.json && statusCursors.json.cursors) || []).find(
     (c) => c.agent_id === 'muse-oppo' && c.channel_id === channelId,
   );
+  await call('POST', '/api/heartbeat', {
+    token: OPPO,
+    body: { interval_ms: 15000, usage: { weekly_used_pct: 6, reset_at: '2027-01-01T11:02:00.000Z', extra_text: '追加残り48億トークン' } },
+  });
+  const statusUsage = await call('GET', '/api/status', { token: ownerToken });
+  const oppoView = ((statusUsage.json && statusUsage.json.agents) || []).find((a) => a.id === 'muse-oppo');
+  check(
+    'heartbeat usage report shows in owner status',
+    !!oppoView && oppoView.status && oppoView.status.usage_weekly_used_pct === 6 && !!oppoView.status.usage_reported_at,
+    oppoView && oppoView.status,
+  );
   check(
     'owner status exposes agent cursors for read receipts',
     statusCursors.status === 200 && !!oppoCursor && oppoCursor.last_seq >= m1.json.message.seq,
@@ -205,6 +221,15 @@ async function main() {
   );
   const cursorBack = await call('POST', '/api/cursors', { token: OPPO, body: { channel_id: channelId, last_seq: 0 } });
   const sigOpp2 = await call('GET', '/api/signal', { token: OPPO });
+  if (wsHandle) {
+    const readPushed = await waitFor(() =>
+      wsHandle.events.find(
+        (e) => e.kind === 'read' && e.agent_id === 'muse-oppo' && e.channel_id === channelId && e.last_seq >= m1.json.message.seq,
+      ),
+    );
+    check('websocket receives instant read receipt on cursor advance', !!readPushed, wsHandle.events.filter((e) => e.kind === 'read'));
+    wsHandle.ws.close();
+  }
   check(
     'cursor cannot move backwards',
     cursorBack.status === 200 && sigOpp2.json.channels.find((c) => c.channel_id === channelId).unread === 0,

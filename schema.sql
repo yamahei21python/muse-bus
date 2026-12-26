@@ -115,7 +115,13 @@ CREATE TABLE IF NOT EXISTS agent_status (
   next_planned_at TEXT,
   interval_ms INTEGER NOT NULL DEFAULT 15000,
   max_lag_ms INTEGER NOT NULL DEFAULT 0,
-  updated_at TEXT
+  updated_at TEXT,
+  -- Weekly usage reported by the agent hook (subscription-status parse; no
+  -- model tokens spent). NULL until the agent first reports.
+  usage_weekly_used_pct REAL,
+  usage_reset_at TEXT,
+  usage_extra_text TEXT,
+  usage_reported_at TEXT
 );
 
 -- Updates on messages you sent (ack / task status / promoted) wake the sender without adding chatter.

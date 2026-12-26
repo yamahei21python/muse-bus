@@ -101,6 +101,10 @@ export interface AgentStatusRow {
   interval_ms: number;
   max_lag_ms: number;
   updated_at: string | null;
+  usage_weekly_used_pct: number | null;
+  usage_reset_at: string | null;
+  usage_extra_text: string | null;
+  usage_reported_at: string | null;
 }
 
 export interface AgentEventRow {

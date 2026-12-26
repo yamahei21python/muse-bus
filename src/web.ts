@@ -52,15 +52,12 @@ export function renderAppHtml(): string {
   #searchResults { max-height: 150px; overflow-y: auto; padding: 6px 12px; background: #12151b; border-bottom: 1px solid var(--line); }
   .searchHit { padding: 3px 0; font-size: 12px; border-bottom: 1px dashed var(--line); }
   #feed { flex: 1; overflow-y: auto; padding: 12px; }
-  .msg { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
-  .msg.t-notify { border-left-color: #7f8cff; }
-  .msg.t-discuss { border-left-color: #5aa9ff; }
-  .msg.t-task { border-left-color: #43c78b; }
-  .msg.t-artifact { border-left-color: #c792ff; }
-  .msg.t-approval_request { border-left-color: #ffb454; }
-  .msg.t-decision { border-left-color: #ff7bd5; background: #1d1622; }
+  /* Left edge + sender name carry the sender's own color (set inline as
+     --sender by senderColor()); message type stays on the badge. */
+  .msg { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--sender, var(--line)); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
+  .msg.t-decision { background: #1d1622; }
   .mhead { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
-  .mhead .sender { color: var(--fg); font-weight: 600; }
+  .mhead .sender { color: var(--sender, var(--fg)); font-weight: 600; }
   .mbody { white-space: pre-wrap; word-break: break-word; margin: 6px 0; font-size: 14px; }
   .mdetails { font-size: 12px; color: var(--muted); margin: 4px 0; word-break: break-word; }
   .badge { font-size: 11px; padding: 1px 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel2); color: var(--muted); }
@@ -209,6 +206,26 @@ export function renderAppHtml(): string {
     return d.toLocaleString('ja-JP', { hour12: false });
   }
   function shortId(id){ return String(id || '').slice(0, 14); }
+  // Internal agent ids stay muse-mac / muse-oppo / muse-x (tokens, hooks and
+  // stored assignees depend on them); every visible label uses the real names.
+  var DISPLAY_NAMES = { 'muse-mac': 'MacMuse', 'muse-oppo': 'OPPOMuse', 'muse-x': 'XMuse' };
+  function displayName(id, fallback){
+    if (DISPLAY_NAMES[id]) return DISPLAY_NAMES[id];
+    return fallback || String(id || '');
+  }
+  function resolveAssignee(v){
+    var t = String(v || '').trim();
+    for (var id in DISPLAY_NAMES) if (DISPLAY_NAMES[id].toLowerCase() === t.toLowerCase()) return id;
+    return t;
+  }
+  function renderFeedPreservingScroll(){
+    if (!state.messages.length) return;
+    var f = $('feed');
+    var near = isNearBottom();
+    var top = f.scrollTop;
+    renderFeed();
+    f.scrollTop = near ? f.scrollHeight : top;
+  }
   function uuid(){
     if (window.crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
     return 'k-' + Date.now() + '-' + Math.random().toString(16).slice(2);
@@ -423,6 +440,17 @@ export function renderAppHtml(): string {
       if (!p) return;
       if (p.kind === 'message' || p.kind === 'message_update') {
         if (p.message) onLiveMessage(p.message);
+      } else if (p.kind === 'read') {
+        // Instant read receipt: cursor advance pushed over the same WebSocket.
+        if (p.agent_id && p.channel_id && typeof p.last_seq === 'number') {
+          if (!state.cursors[p.agent_id]) state.cursors[p.agent_id] = {};
+          var prev = state.cursors[p.agent_id][p.channel_id] || 0;
+          if (p.last_seq > prev) {
+            state.cursors[p.agent_id][p.channel_id] = p.last_seq;
+            state.readSig = JSON.stringify(state.cursors);
+            renderFeedPreservingScroll();
+          }
+        }
       } else if (p.kind === 'delete') {
         state.messages = state.messages.filter(function(m){ return m.id !== p.id && m.thread_id !== p.id; });
         renderFeed();
@@ -504,23 +532,31 @@ export function renderAppHtml(): string {
       var cur = (state.cursors[a.id] || {})[m.channel_id];
       var read = acked[a.id] || (typeof cur === 'number' && cur >= m.seq);
       if (read) readCount++;
-      return '<span class="read ' + (read ? 'yes' : 'no') + '">' + esc(a.id) + (read ? ' 既読' : ' 未読') + '</span>';
+      return '<span class="read ' + (read ? 'yes' : 'no') + '">' + esc(displayName(a.id, a.name)) + (read ? ' 既読' : ' 未読') + '</span>';
     }).join(' ');
     var all = readCount === agents.length;
     var label = all ? '全員既読' : ('既読 ' + readCount + '/' + agents.length);
     return '<div class="reads"><span class="rlabel' + (all ? ' all' : '') + '">' + label + '</span>' + chips + '</div>';
   }
+  var SENDER_COLORS = { 'owner': '#ffb454', 'muse-mac': '#5aa9ff', 'muse-oppo': '#43c78b', 'muse-x': '#c792ff' };
+  var SENDER_PALETTE = ['#ff7bd5', '#7f8cff', '#4fd8d0', '#f2e06b', '#ff8a7a', '#9be15d'];
+  function senderColor(id){
+    if (SENDER_COLORS[id]) return SENDER_COLORS[id];
+    var s = String(id || ''), n = 0;
+    for (var i = 0; i < s.length; i++) n = (n * 31 + s.charCodeAt(i)) >>> 0;
+    return SENDER_PALETTE[n % SENDER_PALETTE.length];
+  }
   function renderMessage(m){
-    var h = '<div class="msg t-' + esc(m.type) + '" data-msg-id="' + esc(m.id) + '">';
+    var h = '<div class="msg t-' + esc(m.type) + '" style="--sender:' + senderColor(m.sender_id) + '" data-msg-id="' + esc(m.id) + '">';
     h += '<div class="mhead"><span class="seq">#' + m.seq + '</span><span class="badge">' + esc(m.type) + '</span>';
     if (m.priority > 0) h += '<span class="badge prio p' + m.priority + '">P' + m.priority + '</span>';
-    h += '<span class="sender">' + esc(m.sender_id) + '</span><span>' + esc(fmtDateTime(m.created_at)) + '</span>';
+    h += '<span class="sender">' + esc(displayName(m.sender_id)) + '</span><span>' + esc(fmtDateTime(m.created_at)) + '</span>';
     if (m.thread_id) h += '<span class="badge">thread ' + esc(shortId(m.thread_id)) + '</span>';
     h += '</div>';
     if (m.body) h += '<div class="mbody">' + esc(m.body) + '</div>';
     var details = [];
     if (m.type === 'task' && m.assignee_id) details.push('担当: <b>' + esc(m.assignee_id) + '</b> (担当だけworking/状態変更可)');
-    else if (m.assignee_id) details.push('宛先: ' + esc(m.assignee_id));
+    else if (m.assignee_id) details.push('宛先: ' + esc(displayName(m.assignee_id)));
     if (m.type === 'task') details.push('状態: <b>' + esc(m.task_status || 'todo') + '</b>');
     if (m.pointer) details.push('pointer: <code>' + esc(m.pointer) + '</code>');
     if (m.meta && m.meta.kind) details.push('kind: ' + esc(m.meta.kind));
@@ -550,20 +586,20 @@ export function renderAppHtml(): string {
     if (details.length) h += '<div class="mdetails">' + details.join(' · ') + '</div>';
     if (m.type === 'approval_request') {
       h += '<div class="approval">承認: <span class="badge appr-' + esc(m.approval_status || 'pending') + '">' + esc(m.approval_status || 'pending') + '</span>';
-      if (m.approval_decided_by) h += ' by ' + esc(m.approval_decided_by) + ' @ ' + esc(fmtDateTime(m.approval_decided_at)) + (m.approval_note ? ' — ' + esc(m.approval_note) : '');
+      if (m.approval_decided_by) h += ' by ' + esc(displayName(m.approval_decided_by)) + ' @ ' + esc(fmtDateTime(m.approval_decided_at)) + (m.approval_note ? ' — ' + esc(m.approval_note) : '');
       if (m.approval_status === 'pending') {
         h += ' <input class="noteInput" data-note-for="' + esc(m.id) + '" placeholder="note (任意)">';
         h += ' <button data-action="approve" data-id="' + esc(m.id) + '">承認</button> <button data-action="deny" class="danger" data-id="' + esc(m.id) + '">拒否</button>';
       }
       h += '</div>';
     }
-    if (m.meta && m.meta.copied) h += '<div class="copied">写した印: <code>' + esc(m.meta.copied.ref) + '</code> by ' + esc(m.meta.copied.by) + ' @ ' + esc(fmtDateTime(m.meta.copied.at)) + '</div>';
+    if (m.meta && m.meta.copied) h += '<div class="copied">写した印: <code>' + esc(m.meta.copied.ref) + '</code> by ' + esc(displayName(m.meta.copied.by)) + ' @ ' + esc(fmtDateTime(m.meta.copied.at)) + '</div>';
     if (m.meta && m.meta.promoted_to) h += '<div class="copied">decisionへ昇格済: <code>' + esc(shortId(m.meta.promoted_to)) + '</code></div>';
     if (m.meta && m.meta.source_id) h += '<div class="copied">source: <code>' + esc(shortId(m.meta.source_id)) + '</code></div>';
     var acks = m.acks || [];
     if (acks.length) {
       h += '<div class="acks">' + acks.map(function(a){
-        return '<span class="ack ack-' + esc(a.state) + '">' + esc(a.agent_id) + ': ' + esc(a.state) + (a.note ? ' — ' + esc(a.note) : '') + '</span>';
+        return '<span class="ack ack-' + esc(a.state) + '">' + esc(displayName(a.agent_id)) + ': ' + esc(a.state) + (a.note ? ' — ' + esc(a.note) : '') + '</span>';
       }).join(' ') + '</div>';
     }
     h += renderReads(m);
@@ -673,13 +709,7 @@ export function renderAppHtml(): string {
       var sig = JSON.stringify(cursors);
       if (sig !== state.readSig) {
         state.readSig = sig;
-        if (state.messages.length) {
-          var f = $('feed');
-          var near = isNearBottom();
-          var top = f.scrollTop;
-          renderFeed();
-          f.scrollTop = near ? f.scrollHeight : top;
-        }
+        renderFeedPreservingScroll();
       }
       state.paused = !!st.paused;
       state.pending = st.pending_approvals || [];
@@ -706,7 +736,7 @@ export function renderAppHtml(): string {
       var info;
       if (!s) { cls += ' off'; info = '未接続'; }
       else {
-        info = '最終成功 ' + fmtDateTime(s.last_success_at) + ' / 次回予定 ' + fmtDateTime(s.next_planned_at);
+        info = '最終成功 ' + fmtDateTime(s.last_success_at);
         if (a.silent && a.silent.silent) {
           cls += ' dead';
           info += ' / 無言死: ' + Math.round((a.silent.overdue_ms || 0) / 1000) + 's 超過 (猶予 ' + Math.round((a.silent.grace_ms || 0) / 1000) + 's)';
@@ -714,9 +744,20 @@ export function renderAppHtml(): string {
           cls += ' alive';
           info += ' / alive';
         }
+        // Weekly remaining right of alive (reported by the hook, no model cost).
+        if (typeof s.usage_weekly_used_pct === 'number') {
+          var left = Math.max(0, Math.round(100 - s.usage_weekly_used_pct));
+          info += ' / 週間残り' + left + '%';
+          if (s.usage_reset_at) info += '（' + fmtDateTime(s.usage_reset_at) + 'リセット）';
+          if (s.usage_extra_text) info += ' / ' + s.usage_extra_text;
+          var repMs = s.usage_reported_at ? Date.parse(s.usage_reported_at) : NaN;
+          if (!isFinite(repMs) || Date.now() - repMs > 2 * 60 * 60 * 1000) info += '（残量情報が古い）';
+        } else {
+          info += ' / 週間残り未報告';
+        }
       }
       if (a.revoked_at) cls += ' revoked';
-      html += '<span class="' + cls + '"><b>' + esc(a.name) + '</b>' + (a.revoked_at ? ' (revoked)' : '') + ' — ' + esc(info) + '</span>';
+      html += '<span class="' + cls + '" style="border-left:4px solid ' + senderColor(a.id) + '"><b style="color:' + senderColor(a.id) + '">' + esc(displayName(a.id, a.name)) + '</b>' + (a.revoked_at ? ' (revoked)' : '') + ' — ' + esc(info) + '</span>';
     });
     $('agentStatus').innerHTML = html;
   }
@@ -726,7 +767,7 @@ export function renderAppHtml(): string {
     if (!pend.length) { $('pendingList').innerHTML = '<div class="muted">なし</div>'; return; }
     $('pendingList').innerHTML = pend.map(function(p){
       return '<div class="pendingCard">' +
-        '<div><b>' + esc(p.sender_id) + '</b> [' + esc(p.channel_id) + '] ' + esc(fmtDateTime(p.created_at)) + '</div>' +
+        '<div><b>' + esc(displayName(p.sender_id)) + '</b> [' + esc(p.channel_id) + '] ' + esc(fmtDateTime(p.created_at)) + '</div>' +
         '<div class="pbody">' + esc(p.body) + '</div>' +
         '<input class="noteInput" data-note-for="' + esc(p.id) + '" placeholder="note (任意)">' +
         '<div><button data-action="approve" data-id="' + esc(p.id) + '">承認</button> ' +
@@ -747,7 +788,7 @@ export function renderAppHtml(): string {
       if (!ms.length) { $('searchResults').innerHTML = '<div class="muted">ヒットなし</div>'; return; }
       $('searchResults').innerHTML = ms.map(function(m){
         return '<div class="searchHit"><button data-action="jump" data-channel="' + esc(m.channel_id) + '" data-root="' + esc(m.thread_id || m.id) + '">開く</button> ' +
-          '<b>#' + m.seq + '</b> [' + esc(m.channel_id) + '] ' + esc(m.type) + ' from ' + esc(m.sender_id) + ' — ' + esc(m.snippet || m.body) + '</div>';
+          '<b>#' + m.seq + '</b> [' + esc(m.channel_id) + '] ' + esc(m.type) + ' from ' + esc(displayName(m.sender_id)) + ' — ' + esc(m.snippet || m.body) + '</div>';
       }).join('');
     } catch (e) { window.alert(e.message); }
   }
@@ -1008,7 +1049,7 @@ export function renderAppHtml(): string {
       priority: Number($('cPriority').value),
       idempotency_key: uuid()
     };
-    var assignee = $('cAssignee').value.trim();
+    var assignee = resolveAssignee($('cAssignee').value);
     if (assignee) payload.assignee_id = assignee;
     var pointer = $('cPointer').value.trim();
     if (pointer) payload.pointer = pointer;

@@ -640,20 +640,32 @@ export async function upsertAgentStatus(
     intervalMs: number;
     maxLagMs: number;
     now: string;
+    usageWeeklyUsedPct: number | null;
+    usageResetAt: string | null;
+    usageExtraText: string | null;
+    usageReportedAt: string | null;
   },
 ): Promise<void> {
   await db
     .prepare(
-      `INSERT INTO agent_status (agent_id, last_success_at, next_planned_at, interval_ms, max_lag_ms, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO agent_status (agent_id, last_success_at, next_planned_at, interval_ms, max_lag_ms, updated_at,
+         usage_weekly_used_pct, usage_reset_at, usage_extra_text, usage_reported_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(agent_id) DO UPDATE SET
          last_success_at = excluded.last_success_at,
          next_planned_at = excluded.next_planned_at,
          interval_ms = excluded.interval_ms,
          max_lag_ms = excluded.max_lag_ms,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at,
+         usage_weekly_used_pct = excluded.usage_weekly_used_pct,
+         usage_reset_at = excluded.usage_reset_at,
+         usage_extra_text = excluded.usage_extra_text,
+         usage_reported_at = excluded.usage_reported_at`,
     )
-    .bind(input.agentId, input.lastSuccessAt, input.nextPlannedAt, input.intervalMs, input.maxLagMs, input.now)
+    .bind(
+      input.agentId, input.lastSuccessAt, input.nextPlannedAt, input.intervalMs, input.maxLagMs, input.now,
+      input.usageWeeklyUsedPct, input.usageResetAt, input.usageExtraText, input.usageReportedAt,
+    )
     .run();
 }
 
