@@ -365,6 +365,7 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   // --- signal / heartbeat / events ---
   if (path === '/api/signal' && method === 'GET') return signalRoute(env, auth);
+  if (path === '/api/poll' && method === 'GET') return pollRoute(env, auth);
   if (path === '/api/routing' && method === 'GET') return routingListRoute(env, url, auth);
   if (path === '/api/heartbeat' && method === 'POST') return heartbeatRoute(request, env, auth);
   if (path === '/api/events' && method === 'GET') return eventsRoute(env, url, auth);
@@ -473,6 +474,7 @@ async function createChannelRoute(request: Request, env: Env, auth: Auth): Promi
   }
   await db.audit(env.DB, auth.actor, 'channel.create', { id: input.id, name: input.name, access: input.access, members }, now);
   const row = await db.getChannel(env.DB, input.id);
+  if (row) await db.bumpChannelAudience(env.DB, row, auth.actor, now);
   return json(
     { ok: true, channel: row ? db.serializeChannel(row, members.sort()) : { id: input.id, access: input.access, members } },
     201,
@@ -509,6 +511,7 @@ async function archiveChannelRoute(env: Env, auth: Auth, channelId: string, arch
   });
   if (changed) {
     await db.audit(env.DB, auth.actor, archive ? 'channel.archive' : 'channel.unarchive', { id: channelId }, now);
+    await db.bumpChannelAudience(env.DB, channel, auth.actor, now);
   }
   const row = await db.getChannel(env.DB, channelId);
   const members = (await db.listChannelMembers(env.DB, channelId)).map((m) => m.agent_id);
@@ -618,7 +621,10 @@ async function addMemberRoute(request: Request, env: Env, auth: Auth, channelId:
     addedBy: auth.actor,
     now,
   });
-  if (added) await db.audit(env.DB, auth.actor, 'channel.member_add', { channel_id: channelId, agent_id: validated.value.agent_id }, now);
+  if (added) {
+    await db.audit(env.DB, auth.actor, 'channel.member_add', { channel_id: channelId, agent_id: validated.value.agent_id }, now);
+    if (validated.value.agent_id !== auth.actor) await db.bumpAgentVersions(env.DB, [validated.value.agent_id], now);
+  }
   const members = await db.listChannelMembers(env.DB, channelId);
   return json(
     { ok: true, channel_id: channelId, added, members: members.map((m) => m.agent_id) },
@@ -635,7 +641,9 @@ async function removeMemberRoute(env: Env, auth: Auth, channelId: string, member
   }
   const removed = await db.removeChannelMember(env.DB, channelId, memberId);
   if (removed) {
-    await db.audit(env.DB, auth.actor, 'channel.member_remove', { channel_id: channelId, agent_id: memberId }, db.nowIso());
+    const now = db.nowIso();
+    await db.audit(env.DB, auth.actor, 'channel.member_remove', { channel_id: channelId, agent_id: memberId }, now);
+    if (memberId !== auth.actor) await db.bumpAgentVersions(env.DB, [memberId], now);
   }
   const members = await db.listChannelMembers(env.DB, channelId);
   return json({ ok: true, channel_id: channelId, removed, members: members.map((m) => m.agent_id) });
@@ -734,6 +742,7 @@ async function pauseRoute(request: Request, env: Env): Promise<Response> {
   const now = db.nowIso();
   await db.setSetting(env.DB, 'agents_paused', paused ? '1' : '0', now);
   await db.audit(env.DB, 'owner', paused ? 'control.pause' : 'control.resume', {}, now);
+  await db.bumpAllAgentVersions(env.DB, 'owner', now);
   const channels = await db.listChannels(env.DB);
   for (const c of channels) await publish(env, c.id, { kind: 'control', paused });
   return json({ ok: true, paused });
@@ -1038,6 +1047,7 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     { id: result.row.id, type: result.row.type, channel_id: result.row.channel_id, seq: result.row.seq },
     now,
   );
+  await db.bumpChannelAudience(env.DB, channel, auth.actor, now);
   const message = db.serializeMessage(result.row, []);
   await publish(env, result.row.channel_id, { kind: 'message', message });
   return json({ ok: true, message, deduplicated: false }, 201);
@@ -1087,6 +1097,7 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
 
   if (changed && msg.sender_id !== auth.actor) {
     await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'ack', now);
+    await db.bumpAgentVersions(env.DB, [msg.sender_id], now);
   }
 
   await db.audit(env.DB, auth.actor, 'message.ack', { id: messageId, state: validated.value.state }, now);
@@ -1282,6 +1293,7 @@ async function taskRoute(request: Request, env: Env, auth: Auth, messageId: stri
   if (msg.sender_id !== auth.actor) {
     await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'task', now);
   }
+  await db.bumpAgentVersions(env.DB, [msg.sender_id, msg.assignee_id].filter((id) => id !== auth.actor), now);
   await db.audit(env.DB, auth.actor, 'message.task', { id: messageId, status: validated.value }, now);
   await publishMessageUpdate(env, messageId);
   const message = await loadSerializedMessage(env, messageId);
@@ -1334,6 +1346,11 @@ async function assignRoute(request: Request, env: Env, auth: Auth, messageId: st
   if (msg.sender_id !== auth.actor) {
     await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'task', now);
   }
+  await db.bumpAgentVersions(
+    env.DB,
+    [validated.value.assignee_id, msg.sender_id, previous].filter((id) => id !== auth.actor),
+    now,
+  );
   await db.audit(env.DB, auth.actor, 'message.assign', { id: messageId, from: previous, to: validated.value.assignee_id }, now);
   await publishMessageUpdate(env, messageId);
   return json({ ok: true, message: await loadSerializedMessage(env, messageId) });
@@ -1359,6 +1376,8 @@ async function copiedRoute(request: Request, env: Env, auth: Auth, messageId: st
   meta.copied = { ref, at: now, by: auth.actor };
   await db.updateMessageMeta(env.DB, messageId, meta);
   await db.audit(env.DB, auth.actor, 'message.copied', { id: messageId, ref }, now);
+  const copiedChannel = await db.getChannel(env.DB, msg.channel_id);
+  if (copiedChannel) await db.bumpChannelAudience(env.DB, copiedChannel, auth.actor, now);
   await publishMessageUpdate(env, messageId);
   return json({ ok: true, message: await loadSerializedMessage(env, messageId) });
 }
@@ -1437,6 +1456,8 @@ async function promoteRoute(request: Request, env: Env, auth: Auth, sourceId: st
       await db.addAgentEvent(env.DB, source.sender_id, source.id, 'promoted', now);
     }
     await db.audit(env.DB, auth.actor, 'message.promote', { source_id: source.id, decision_id: result.row.id }, now);
+    const promoteChannel = await db.getChannel(env.DB, source.channel_id);
+    if (promoteChannel) await db.bumpChannelAudience(env.DB, promoteChannel, auth.actor, now);
     await publishMessageUpdate(env, source.id);
     await publish(env, result.row.channel_id, { kind: 'message', message: db.serializeMessage(result.row, []) });
   }
@@ -1458,6 +1479,7 @@ async function deleteRoute(env: Env, auth: Auth, messageId: string): Promise<Res
   const now = db.nowIso();
   await db.tombstoneMessage(env.DB, messageId, now);
   await db.audit(env.DB, 'owner', 'message.delete', { id: messageId, channel_id: msg.channel_id }, now);
+  if (deleteChannel) await db.bumpChannelAudience(env.DB, deleteChannel, 'owner', now);
   await publish(env, msg.channel_id, { kind: 'delete', id: messageId, channel_id: msg.channel_id });
   return json({ ok: true, id: messageId, deleted_at: now });
 }
@@ -1577,6 +1599,42 @@ async function heartbeatRoute(request: Request, env: Env, auth: Auth): Promise<R
     grace_ms: computeGraceMs(maxLagMs),
     max_lag_ms: maxLagMs,
     poll_seconds: Math.max(1, Math.round(intervalMs / 1000)),
+  });
+}
+
+// Two-stage poll, stage 1: read only the caller's agent_state row (plus the
+// paused flag). Hooks compare `version` with the previous poll and fetch
+// /api/signal only when it changed. Liveness (agent_status) is refreshed at
+// most once a minute so idle polling is ~2 row reads and no writes.
+async function pollRoute(env: Env, auth: Auth): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'poll is for agent tokens; owner uses /api/status', 403);
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const state = await db.getAgentState(env.DB, auth.actor);
+  const lastSeenMs = state?.last_seen_at ? Date.parse(state.last_seen_at) : NaN;
+  if (!Number.isFinite(lastSeenMs) || nowMs - lastSeenMs >= 60_000) {
+    await db.touchAgentSeen(env.DB, auth.actor, now);
+    const prev = await db.getAgentStatus(env.DB, auth.actor);
+    await db.upsertAgentStatus(env.DB, {
+      agentId: auth.actor,
+      lastSuccessAt: now,
+      nextPlannedAt: new Date(nowMs + 90_000).toISOString(),
+      intervalMs: prev?.interval_ms ?? 15000,
+      maxLagMs: prev?.max_lag_ms ?? 0,
+      now,
+      usageWeeklyUsedPct: prev?.usage_weekly_used_pct ?? null,
+      usageResetAt: prev?.usage_reset_at ?? null,
+      usageExtraText: prev?.usage_extra_text ?? null,
+      usageReportedAt: prev?.usage_reported_at ?? null,
+    });
+  }
+  const paused = await db.isPaused(env.DB);
+  return json({
+    ok: true,
+    agent: auth.actor,
+    version: Number(state?.version ?? 0),
+    paused,
+    server_time: now,
   });
 }
 
@@ -1723,6 +1781,7 @@ async function approvalDecisionRoute(request: Request, env: Env, messageId: stri
     }
   }
 
+  if (approvalChannel) await db.bumpChannelAudience(env.DB, approvalChannel, 'owner', now);
   await publishMessageUpdate(env, messageId);
   return json({
     ok: true,

@@ -149,6 +149,16 @@ CREATE TABLE IF NOT EXISTS event_cursors (
   updated_at TEXT NOT NULL
 );
 
+-- Two-stage poll: one version row per agent. Write paths bump the version of
+-- every affected agent; hooks read only this row (GET /api/poll) and fetch
+-- the full signal only when the version changed.
+CREATE TABLE IF NOT EXISTS agent_state (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id),
+  version INTEGER NOT NULL DEFAULT 0,
+  last_seen_at TEXT,
+  updated_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,

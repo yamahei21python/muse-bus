@@ -273,6 +273,87 @@ export const CHANNEL_VISIBLE_SQL = `(c.id IN ('general', 'decisions') OR COALESC
 // this fragment. Plain reads (GET messages, export) do not.
 export const CHANNEL_ACTIVE_SQL = `c.archived_at IS NULL`;
 
+// --- two-stage poll (agent_state version rows) ---
+//
+// Every write path that can change what an agent would see in /api/signal
+// bumps that agent's version. Hooks poll GET /api/poll (one row) and fetch
+// the full signal only on change, so idle polling costs ~1 row read instead
+// of a signal snapshot. Missing a bump path means a missed wakeup, so the
+// audience rules live here and are covered by test/poll.test.ts + smoke.
+
+export interface AgentStateRow {
+  agent_id: string;
+  version: number;
+  last_seen_at: string | null;
+  updated_at: string | null;
+}
+
+export async function getAgentState(db: D1Database, agentId: string): Promise<AgentStateRow | null> {
+  return db.prepare('SELECT * FROM agent_state WHERE agent_id = ?').bind(agentId).first<AgentStateRow>();
+}
+
+// Bump versions for the given agents (deduped, nulls/owner dropped: the
+// owner reads via the Web UI, not /api/poll).
+export async function bumpAgentVersions(
+  db: D1Database,
+  agentIds: Array<string | null | undefined>,
+  now: string,
+): Promise<void> {
+  const ids = [...new Set(agentIds.filter((id): id is string => !!id && id !== 'owner'))];
+  if (ids.length === 0) return;
+  for (const id of ids) {
+    await db
+      .prepare(
+        `INSERT INTO agent_state (agent_id, version, updated_at) VALUES (?, 1, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET version = version + 1, updated_at = excluded.updated_at`,
+      )
+      .bind(id, now)
+      .run();
+  }
+}
+
+export async function bumpAllAgentVersions(db: D1Database, excludeActor: string, now: string): Promise<void> {
+  const agents = await listAgents(db);
+  await bumpAgentVersions(
+    db,
+    agents.filter((a) => a.role === 'muse' && !a.revoked_at && a.id !== excludeActor).map((a) => a.id),
+    now,
+  );
+}
+
+// Agents that can see a channel: everyone for open (general/decisions
+// always count as open), members only for invite.
+export async function channelAudience(db: D1Database, channel: ChannelRow): Promise<string[]> {
+  const open = channel.id === 'general' || channel.id === 'decisions' || (channel.access ?? 'open') === 'open';
+  if (open) {
+    const agents = await listAgents(db);
+    return agents.filter((a) => a.role === 'muse' && !a.revoked_at).map((a) => a.id);
+  }
+  const members = await listChannelMembers(db, channel.id);
+  return members.map((m) => m.agent_id);
+}
+
+export async function bumpChannelAudience(
+  db: D1Database,
+  channel: ChannelRow,
+  excludeActor: string,
+  now: string,
+): Promise<void> {
+  const audience = await channelAudience(db, channel);
+  await bumpAgentVersions(db, audience.filter((id) => id !== excludeActor), now);
+}
+
+// Record poll liveness, throttled by the caller. Does not bump version.
+export async function touchAgentSeen(db: D1Database, agentId: string, now: string): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO agent_state (agent_id, version, last_seen_at, updated_at) VALUES (?, 0, ?, ?)
+       ON CONFLICT(agent_id) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
+    )
+    .bind(agentId, now, now)
+    .run();
+}
+
 // --- settings ---
 
 export async function getSetting(db: D1Database, key: string): Promise<string | null> {
@@ -869,18 +950,29 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
     .bind(agentId, agentId)
     .first<{ n: number }>();
 
-  const items = await db
-    .prepare(
-      `SELECT m.id, m.seq, m.channel_id, m.type, m.priority, m.sender_id, m.thread_id, m.assignee_id, m.created_at
-       FROM messages m
-       JOIN channels c ON c.id = m.channel_id
-       LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = m.channel_id
-       WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)
-         AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}
-       ORDER BY m.priority DESC, m.seq ASC LIMIT 20`,
-    )
-    .bind(agentId, agentId, agentId)
-    .all<Record<string, unknown>>();
+  // Unread items: per-channel range reads on idx_messages_channel_seq, only
+  // for channels that actually have unread rows. The previous single query
+  // (JOIN + ORDER BY priority) scanned the whole messages table per poll.
+  const unreadChannels = channelRows.results.filter((r) => Number(r.unread ?? 0) > 0);
+  const itemRows: Array<Record<string, unknown>> = [];
+  if (unreadChannels.length > 0) {
+    for (const r of unreadChannels) {
+      const res = await db
+        .prepare(
+          `SELECT m.id, m.seq, m.channel_id, m.type, m.priority, m.sender_id, m.thread_id, m.assignee_id, m.created_at
+           FROM messages m
+           WHERE m.channel_id = ? AND m.seq > ? AND m.deleted_at IS NULL AND m.sender_id != ?
+           ORDER BY m.seq ASC`,
+        )
+        .bind(r.channel_id, Number(r.cursor ?? 0), agentId)
+        .all<Record<string, unknown>>();
+      itemRows.push(...res.results);
+    }
+    itemRows.sort(
+      (a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0) || Number(a.seq ?? 0) - Number(b.seq ?? 0),
+    );
+  }
+  const items = { results: itemRows.slice(0, 20) };
 
   const updateTotal = await db
     .prepare(
