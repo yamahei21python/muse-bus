@@ -394,6 +394,43 @@ export function canManageMembers(input: MemberManageInput): boolean {
   return input.isOwner || (!!input.createdBy && input.actor === input.createdBy);
 }
 
+// --- channel archive (pure rules, enforced server-side) ---
+
+// general / decisions are the always-on rooms; they can never be archived.
+export const ARCHIVE_PROTECTED_CHANNEL_IDS = OPEN_CHANNEL_IDS;
+
+export function isArchiveProtectedChannel(channelId: string): boolean {
+  return (ARCHIVE_PROTECTED_CHANNEL_IDS as readonly string[]).includes(channelId);
+}
+
+export function isChannelArchived(channel: { archived_at?: string | null } | null | undefined): boolean {
+  return !!channel?.archived_at;
+}
+
+export interface ChannelArchiveInput {
+  channelId: string;
+  isOwner: boolean;
+  actor: string;
+  createdBy: string | null | undefined;
+}
+
+// Only the owner archives / unarchives a channel (owner decision
+// 2026-12-26; creators ask the owner). Protected rooms are refused for
+// everyone (the route answers 400 there before this permission check, so
+// this also returning false is a backstop).
+export function canArchiveChannel(input: ChannelArchiveInput): boolean {
+  if (isArchiveProtectedChannel(input.channelId)) return false;
+  return input.isOwner;
+}
+
+export const EXPORT_FORMATS = ['md', 'json'] as const;
+export type ExportFormat = (typeof EXPORT_FORMATS)[number];
+
+export function parseExportFormat(raw: string | null): ExportFormat | null {
+  if (raw === null || raw === '') return 'md';
+  return (EXPORT_FORMATS as readonly string[]).includes(raw) ? (raw as ExportFormat) : null;
+}
+
 export function validateChannelCreateInput(raw: unknown): ValidationResult<{
   id: string;
   name: string;

@@ -14,11 +14,15 @@ import {
   advanceCursor,
   buildFtsQuery,
   canAccessChannel,
+  canArchiveChannel,
   canManageMembers,
   canWorkTask,
   computeGraceMs,
   computeSilentDeath,
   effectiveChannelAccess,
+  isArchiveProtectedChannel,
+  isChannelArchived,
+  parseExportFormat,
   updateMaxLagMs,
   validateAckInput,
   validateAssignInput,
@@ -28,6 +32,7 @@ import {
   validateTaskStatusInput,
 } from './validate';
 import { renderAppHtml } from './web';
+import { buildChannelExportJson, buildChannelExportMarkdown } from './export';
 
 export { Channel } from './channel';
 
@@ -106,16 +111,29 @@ async function channelAccessError(
   return fail('channel_forbidden', `channel ${channel.id} is invite-only and ${auth.actor} is not a member`, 403);
 }
 
-function channelArchivedError(channel: { id: string; archived_at?: string | null }): Response | null {
-  if (!channel.archived_at) return null;
-  return fail('channel_archived', `channel ${channel.id} is archived; unarchive it before posting`, 409);
-}
-
 async function messageChannelAccessError(env: Env, auth: Auth, channelId: string): Promise<Response | null> {
   if (auth.kind === 'owner') return null;
   const channel = await db.getChannel(env.DB, channelId);
   if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
   return channelAccessError(env, auth, channel);
+}
+
+// Archived channels are read-only history: reads and export pass, every
+// write (post / ack / task / assign / promote / copied / member change /
+// artifact upload / approval decision) is refused with 423, same shape as
+// agents_paused. Unarchive first to write again.
+function channelArchivedError(channel: { id: string; archived_at?: string | null }): Response | null {
+  if (!isChannelArchived(channel)) return null;
+  return fail('channel_archived', `channel ${channel.id} is archived (read-only); unarchive it to write`, 423);
+}
+
+// Access + archived gate for writes against an existing message's channel.
+async function messageWriteGate(env: Env, auth: Auth, channelId: string): Promise<Response | null> {
+  const channel = await db.getChannel(env.DB, channelId);
+  if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  const denied = await channelAccessError(env, auth, channel);
+  if (denied) return denied;
+  return channelArchivedError(channel);
 }
 
 async function publish(env: Env, channelId: string, payload: Record<string, unknown>): Promise<void> {
@@ -214,14 +232,6 @@ async function route(request: Request, env: Env): Promise<Response> {
   // --- channels ---
   if (path === '/api/channels' && method === 'GET') return listChannelsRoute(env, auth);
   if (path === '/api/channels' && method === 'POST') return createChannelRoute(request, env, auth);
-  const archiveMatch = /^\/api\/channels\/([a-z0-9][a-z0-9_-]{0,40})\/(archive|unarchive|export)$/.exec(path);
-  if (archiveMatch) {
-    if (auth.kind !== 'owner') return fail('owner_only', 'channel archive/export requires owner auth', 403);
-    if (archiveMatch[2] === 'export' && method === 'GET') return exportChannelRoute(env, archiveMatch[1]);
-    if (archiveMatch[2] !== 'export' && method === 'POST') {
-      return archiveChannelRoute(env, archiveMatch[1], archiveMatch[2] === 'archive');
-    }
-  }
   const memberMatch = /^\/api\/channels\/([a-z0-9][a-z0-9_-]{0,40})\/members(?:\/([a-z0-9][a-z0-9_-]{1,39}))?$/.exec(path);
   if (memberMatch) {
     const channelId = memberMatch[1];
@@ -229,6 +239,15 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (!memberId && method === 'GET') return listMembersRoute(env, auth, channelId);
     if (!memberId && method === 'POST') return addMemberRoute(request, env, auth, channelId);
     if (memberId && method === 'DELETE') return removeMemberRoute(env, auth, channelId, memberId);
+  }
+
+  const channelActionMatch = /^\/api\/channels\/([a-z0-9][a-z0-9_-]{0,40})\/(archive|unarchive|export)$/.exec(path);
+  if (channelActionMatch) {
+    const channelId = channelActionMatch[1];
+    const action = channelActionMatch[2];
+    if (action === 'archive' && method === 'POST') return archiveChannelRoute(env, auth, channelId, true);
+    if (action === 'unarchive' && method === 'POST') return archiveChannelRoute(env, auth, channelId, false);
+    if (action === 'export' && method === 'GET') return exportChannelRoute(env, url, auth, channelId);
   }
 
   // --- agents / setup (owner only) ---
@@ -440,51 +459,93 @@ async function createChannelRoute(request: Request, env: Env, auth: Auth): Promi
   );
 }
 
-async function archiveChannelRoute(env: Env, channelId: string, archive: boolean): Promise<Response> {
+// Archive / unarchive: owner only. general / decisions
+// can never be archived (400). Repeating the same transition is an
+// idempotent no-op (200, changed: false, original archived_at/by kept).
+async function archiveChannelRoute(env: Env, auth: Auth, channelId: string, archive: boolean): Promise<Response> {
   const channel = await db.getChannel(env.DB, channelId);
   if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  if (archive && isArchiveProtectedChannel(channelId)) {
+    return fail('channel_archive_protected', `channel ${channelId} cannot be archived`, 400);
+  }
+  if (
+    !canArchiveChannel({
+      channelId,
+      isOwner: auth.kind === 'owner',
+      actor: auth.actor,
+      createdBy: channel.created_by,
+    }) &&
+    // Unarchiving a protected room that somehow got archived must stay
+    // possible for the owner; canArchiveChannel refuses protected ids.
+    !(auth.kind === 'owner' && !archive)
+  ) {
+    return fail('archive_forbidden', 'only the owner can archive/unarchive', 403);
+  }
   const now = db.nowIso();
-  const already = archive ? !!channel.archived_at : !channel.archived_at;
-  if (!already) {
-    await db.setChannelArchived(env.DB, channelId, archive ? now : null, archive ? 'owner' : null);
-    await db.audit(env.DB, 'owner', archive ? 'channel.archive' : 'channel.unarchive', { id: channelId }, now);
-    await publish(env, channelId, { kind: 'channel_archive', channel_id: channelId, archived: archive });
+  const changed = await db.setChannelArchived(env.DB, {
+    channelId,
+    archivedAt: archive ? now : null,
+    archivedBy: archive ? auth.actor : null,
+  });
+  if (changed) {
+    await db.audit(env.DB, auth.actor, archive ? 'channel.archive' : 'channel.unarchive', { id: channelId }, now);
   }
   const row = await db.getChannel(env.DB, channelId);
   const members = (await db.listChannelMembers(env.DB, channelId)).map((m) => m.agent_id);
-  return json({ ok: true, archived: archive, already, channel: row ? db.serializeChannel(row, members) : null });
+  const serialized = row ? db.serializeChannel(row, members) : null;
+  if (changed) {
+    await publish(env, channelId, {
+      kind: 'channel_archive',
+      channel_id: channelId,
+      archived: archive,
+      channel: serialized,
+    });
+  }
+  return json({ ok: true, channel: serialized, archived: archive, changed });
 }
 
-async function exportChannelRoute(env: Env, channelId: string): Promise<Response> {
+// Full-channel export (md default, or json). Same visibility as reading:
+// owner always, open channels any agent, invite channels members only
+// (non-members get 403 channel_forbidden). Works archived or not.
+// Attachments are metadata only.
+async function exportChannelRoute(env: Env, url: URL, auth: Auth, channelId: string): Promise<Response> {
+  const format = parseExportFormat(url.searchParams.get('format'));
+  if (!format) return fail('invalid_export_format', 'format must be md|json', 400);
   const channel = await db.getChannel(env.DB, channelId);
   if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
-  const members = (await db.listChannelMembers(env.DB, channelId)).map((m) => m.agent_id);
-  // Page through the whole channel in seq order; cap keeps one response sane.
-  const CAP = 20000;
-  const rows: MessageRow[] = [];
-  let after = 0;
-  while (rows.length < CAP) {
-    const page = await db.listMessages(env.DB, { channelId, afterSeq: after, limit: 200 });
-    if (page.length === 0) break;
-    rows.push(...page);
-    after = page[page.length - 1].seq;
-    if (page.length < 200) break;
+  const denied = await channelAccessError(env, auth, channel);
+  if (denied) return denied;
+
+  const messages: Awaited<ReturnType<typeof withAcks>> = [];
+  let afterSeq = 0;
+  for (;;) {
+    const rows = await db.listChannelMessagesForExport(env.DB, channelId, afterSeq, 500);
+    if (rows.length === 0) break;
+    messages.push(...(await withAcks(env, rows)));
+    afterSeq = rows[rows.length - 1].seq;
+    if (rows.length < 500) break;
   }
-  return json({
-    ok: true,
-    exported_at: db.nowIso(),
-    channel: db.serializeChannel(channel, members),
-    message_count: rows.length,
-    truncated: rows.length >= CAP,
-    messages: await withAcks(env, rows),
+  const members = (await db.listChannelMembers(env.DB, channelId)).map((m) => m.agent_id);
+  const serialized = db.serializeChannel(channel, members);
+  const exportedAt = db.nowIso();
+  const filename = `muse-bus-${channelId}-export.${format}`;
+  if (format === 'json') {
+    return json(buildChannelExportJson(serialized, messages, exportedAt), 200, {
+      'content-disposition': `attachment; filename="${filename}"`,
+    });
+  }
+  return new Response(buildChannelExportMarkdown(serialized, messages, exportedAt), {
+    headers: {
+      'content-type': 'text/markdown; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-disposition': `attachment; filename="${filename}"`,
+    },
   });
 }
 
 async function memberManageGate(env: Env, auth: Auth, channelId: string) {
   const channel = await db.getChannel(env.DB, channelId);
   if (!channel) return { error: fail('channel_not_found', `channel ${channelId} not found`, 404) };
-  const archivedGate = channelArchivedError(channel);
-  if (archivedGate) return { error: archivedGate };
   if (effectiveChannelAccess(channel.id, channel.access) !== 'invite') {
     return { error: fail('channel_open', `channel ${channelId} is open to everyone; membership is not managed`, 400) };
   }
@@ -499,6 +560,8 @@ async function memberManageGate(env: Env, auth: Auth, channelId: string) {
   ) {
     return { error: fail('member_manage_forbidden', 'only the owner or the channel creator manages members', 403) };
   }
+  const archived = channelArchivedError(channel);
+  if (archived) return { error: archived };
   return { channel };
 }
 
@@ -686,9 +749,11 @@ async function ownerStatusRoute(env: Env): Promise<Response> {
   });
 
   const pending = await env.DB.prepare(
-    `SELECT id, channel_id, sender_id, body, priority, created_at, thread_id
-     FROM messages WHERE type = 'approval_request' AND approval_status = 'pending' AND deleted_at IS NULL
-     ORDER BY seq DESC LIMIT 20`,
+    `SELECT m.id, m.channel_id, m.channel_seq, m.sender_id, m.body, m.priority, m.created_at, m.thread_id
+     FROM messages m JOIN channels c ON c.id = m.channel_id
+     WHERE m.type = 'approval_request' AND m.approval_status = 'pending' AND m.deleted_at IS NULL
+       AND c.archived_at IS NULL
+     ORDER BY m.seq DESC LIMIT 20`,
   ).all();
 
   // Read receipts for the owner UI: per-agent channel cursors (last_read_seq).
@@ -967,7 +1032,7 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
 
   const msg = await db.getMessage(env.DB, messageId);
   if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
-  const deniedAck = await messageChannelAccessError(env, auth, msg.channel_id);
+  const deniedAck = await messageWriteGate(env, auth, msg.channel_id);
   if (deniedAck) return deniedAck;
   if (msg.sender_id === auth.actor) return fail('cannot_ack_own_message', 'cannot ack your own message', 400);
   if (msg.type === 'approval_request' && msg.assignee_id === 'owner') {
@@ -1023,7 +1088,7 @@ async function taskRoute(request: Request, env: Env, auth: Auth, messageId: stri
   const msg = await db.getMessage(env.DB, messageId);
   if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
   if (msg.type !== 'task') return fail('not_a_task', 'message is not a task', 400);
-  const deniedTask = await messageChannelAccessError(env, auth, msg.channel_id);
+  const deniedTask = await messageWriteGate(env, auth, msg.channel_id);
   if (deniedTask) return deniedTask;
   if (
     !canWorkTask({ isOwner: auth.kind === 'owner', actor: auth.actor, assigneeId: msg.assignee_id, action: 'status' })
@@ -1053,7 +1118,7 @@ async function assignRoute(request: Request, env: Env, auth: Auth, messageId: st
   const msg = await db.getMessage(env.DB, messageId);
   if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
   if (msg.type !== 'task') return fail('not_a_task', 'only task messages have an assignee', 400);
-  const denied = await messageChannelAccessError(env, auth, msg.channel_id);
+  const denied = await messageWriteGate(env, auth, msg.channel_id);
   if (denied) return denied;
   if (
     !canWorkTask({
@@ -1104,7 +1169,7 @@ async function copiedRoute(request: Request, env: Env, auth: Auth, messageId: st
 
   const msg = await db.getMessage(env.DB, messageId);
   if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
-  const deniedCopied = await messageChannelAccessError(env, auth, msg.channel_id);
+  const deniedCopied = await messageWriteGate(env, auth, msg.channel_id);
   if (deniedCopied) return deniedCopied;
   if (msg.type !== 'decision') return fail('only_decision_can_be_marked_copied', 'only decision messages carry the copied mark', 400);
 
@@ -1126,13 +1191,8 @@ async function promoteRoute(request: Request, env: Env, auth: Auth, sourceId: st
 
   const source = await db.getMessage(env.DB, sourceId);
   if (!source || source.deleted_at) return fail('message_not_found', 'source message not found', 404);
-  const deniedPromote = await messageChannelAccessError(env, auth, source.channel_id);
+  const deniedPromote = await messageWriteGate(env, auth, source.channel_id);
   if (deniedPromote) return deniedPromote;
-  const promoteChannel = await db.getChannel(env.DB, source.channel_id);
-  if (promoteChannel) {
-    const archivedPromote = channelArchivedError(promoteChannel);
-    if (archivedPromote) return archivedPromote;
-  }
   if (source.type === 'decision') return fail('already_decision', 'source is already a decision', 400);
 
   const sourceMeta = db.parseMeta(source.meta);
@@ -1211,6 +1271,9 @@ async function deleteRoute(env: Env, auth: Auth, messageId: string): Promise<Res
   if (auth.kind !== 'owner') return fail('owner_only', 'only owner can tombstone messages', 403);
   const msg = await db.getMessage(env.DB, messageId);
   if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  const deleteChannel = await db.getChannel(env.DB, msg.channel_id);
+  const archivedDelete = deleteChannel ? channelArchivedError(deleteChannel) : null;
+  if (archivedDelete) return archivedDelete;
   const now = db.nowIso();
   await db.tombstoneMessage(env.DB, messageId, now);
   await db.audit(env.DB, 'owner', 'message.delete', { id: messageId, channel_id: msg.channel_id }, now);
@@ -1413,10 +1476,15 @@ async function approvalsListRoute(env: Env, url: URL): Promise<Response> {
   }
   const rows = status === 'all'
     ? await env.DB.prepare(
-        `SELECT * FROM messages WHERE type = 'approval_request' AND deleted_at IS NULL ORDER BY seq DESC LIMIT 100`,
+        `SELECT m.* FROM messages m JOIN channels c ON c.id = m.channel_id
+         WHERE m.type = 'approval_request' AND m.deleted_at IS NULL AND c.archived_at IS NULL
+         ORDER BY m.seq DESC LIMIT 100`,
       ).all<MessageRow>()
     : await env.DB.prepare(
-        `SELECT * FROM messages WHERE type = 'approval_request' AND approval_status = ? AND deleted_at IS NULL ORDER BY seq DESC LIMIT 100`,
+        `SELECT m.* FROM messages m JOIN channels c ON c.id = m.channel_id
+         WHERE m.type = 'approval_request' AND m.approval_status = ? AND m.deleted_at IS NULL
+           AND c.archived_at IS NULL
+         ORDER BY m.seq DESC LIMIT 100`,
       ).bind(status).all<MessageRow>();
   const messages = await withAcks(env, rows.results);
   return json({ ok: true, messages });
@@ -1435,6 +1503,9 @@ async function approvalDecisionRoute(request: Request, env: Env, messageId: stri
   const msg = await db.getMessage(env.DB, messageId);
   if (!msg || msg.deleted_at) return fail('message_not_found', 'approval request not found', 404);
   if (msg.type !== 'approval_request') return fail('not_approval_request', 'message is not an approval_request', 400);
+  const approvalChannel = await db.getChannel(env.DB, msg.channel_id);
+  const archivedApproval = approvalChannel ? channelArchivedError(approvalChannel) : null;
+  if (archivedApproval) return archivedApproval;
   if (msg.approval_status !== 'pending') {
     return fail(
       'already_decided',
