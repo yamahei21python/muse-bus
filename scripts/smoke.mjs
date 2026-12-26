@@ -101,6 +101,14 @@ async function main() {
       appHtml.includes('keyCode === 229'),
   );
   check('read receipt UI present', appHtml.includes('既読') && appHtml.includes('未読') && appHtml.includes('renderReads'));
+  // Regression: a slow fetch for the previous channel must not overwrite the
+  // feed after switching channels (general messages shown under #decisions).
+  check(
+    'channel switch discards stale loads',
+    appHtml.includes('loadGen') &&
+      appHtml.includes('gen !== state.loadGen') &&
+      appHtml.includes('msg.channel_id !== state.current'),
+  );
 
   // --- owner login (cookie) ---
   const badLogin = await call('POST', '/api/owner/login', { body: { token: 'wrong-token' } });

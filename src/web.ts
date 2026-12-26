@@ -188,7 +188,7 @@ export function renderAppHtml(): string {
 </div>
 <script>
 (function(){
-  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false };
+  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false, loadGen: 0 };
   function $(id){ return document.getElementById(id); }
   function esc(s){
     return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function(c){
@@ -389,6 +389,7 @@ export function renderAppHtml(): string {
 
   async function selectChannel(id){
     if (state.current && state.current !== id) saveDraft();
+    state.loadGen++;
     state.current = id;
     state.threadRoot = null;
     state.messages = [];
@@ -397,24 +398,32 @@ export function renderAppHtml(): string {
     renderChannels();
     renderThreadCtx();
     $('chTitle').textContent = '#' + id;
+    var gen = state.loadGen;
     await loadTail(id);
+    if (gen !== state.loadGen) return;
     connectWs();
     restoreDraft();
     setComposerError('');
     $('cBody').focus();
   }
   async function loadTail(ch){
+    var gen = state.loadGen;
     state.messages = [];
     state.lastSeq = 0;
     var data = await api('/api/messages?channel=' + encodeURIComponent(ch) + '&tail=1&limit=150');
+    // A newer channel/thread selection superseded this load while it was in
+    // flight; applying it would paint the old channel under the new title.
+    if (gen !== state.loadGen || ch !== state.current) return;
     (data.messages || []).forEach(upsertState);
     renderFeed();
     scrollBottom();
   }
   async function openThread(rootId){
+    var gen = ++state.loadGen;
     state.threadRoot = rootId;
     renderThreadCtx();
     var data = await api('/api/messages?thread=' + encodeURIComponent(rootId));
+    if (gen !== state.loadGen || rootId !== state.threadRoot) return;
     state.messages = [];
     state.lastSeq = 0;
     (data.messages || []).forEach(upsertState);
@@ -477,15 +486,20 @@ export function renderAppHtml(): string {
   }
   async function safetyPoll(){
     if (!state.current || !state.status) return;
+    var gen = state.loadGen;
+    var ch = state.current;
+    var root = state.threadRoot;
     try {
-      if (state.threadRoot) {
-        var t = await api('/api/messages?thread=' + encodeURIComponent(state.threadRoot));
+      if (root) {
+        var t = await api('/api/messages?thread=' + encodeURIComponent(root));
+        if (gen !== state.loadGen || ch !== state.current || root !== state.threadRoot) return;
         state.messages = [];
         state.lastSeq = 0;
         (t.messages || []).forEach(upsertState);
         renderFeed();
       } else {
-        var d = await api('/api/messages?channel=' + encodeURIComponent(state.current) + '&after_seq=' + state.lastSeq + '&limit=200');
+        var d = await api('/api/messages?channel=' + encodeURIComponent(ch) + '&after_seq=' + state.lastSeq + '&limit=200');
+        if (gen !== state.loadGen || ch !== state.current || state.threadRoot) return;
         var ms = d.messages || [];
         if (ms.length) { ms.forEach(upsertState); renderFeed(); }
       }
@@ -494,6 +508,9 @@ export function renderAppHtml(): string {
 
   function upsertState(msg){
     if (!msg || !msg.id) return;
+    // Never let another channel's message into the visible feed, whatever
+    // async path delivered it (stale load, poll, or live push).
+    if (state.current && msg.channel_id && msg.channel_id !== state.current) return;
     var found = false;
     for (var i = 0; i < state.messages.length; i++) {
       if (state.messages[i].id === msg.id) {
