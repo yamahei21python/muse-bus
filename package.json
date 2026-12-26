@@ -1,0 +1,25 @@
+{
+  "name": "muse-bus",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Thin message bus for MacMuse / OPPOMuse / XMuse + owner on Cloudflare (Worker + D1 + Durable Objects + R2).",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "smoke": "node scripts/smoke.mjs",
+    "db:init": "wrangler d1 execute muse-bus --remote --file=./schema.sql",
+    "db:init:local": "wrangler d1 execute muse-bus --local --file=./schema.sql"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261216.1",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7",
+    "wrangler": "^4.170.0"
+  }
+}

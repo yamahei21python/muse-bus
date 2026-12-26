@@ -1,0 +1,29 @@
+name = "muse-bus"
+main = "src/index.ts"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+[vars]
+MAX_AUTONOMOUS_TURNS = "10"
+DECISION_WRITER = "muse-mac"
+
+# 1) wrangler d1 create muse-bus  -> replace database_id below
+[[d1_databases]]
+binding = "DB"
+database_name = "muse-bus"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+# 2) wrangler r2 bucket create muse-bus-artifacts
+[[r2_buckets]]
+binding = "ARTIFACTS"
+bucket_name = "muse-bus-artifacts"
+
+[[durable_objects.bindings]]
+name = "CHANNEL"
+class_name = "Channel"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Channel"]
+
+# Secret: wrangler secret put OWNER_TOKEN

@@ -1,0 +1,147 @@
+-- muse-bus schema (D1 / SQLite)
+-- Apply with: wrangler d1 execute muse-bus --remote --file=./schema.sql
+
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS agents (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL DEFAULT 'muse' CHECK (role IN ('muse', 'owner')),
+  token_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS channels (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  topic TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  channel_id TEXT NOT NULL REFERENCES channels(id),
+  sender_id TEXT NOT NULL REFERENCES agents(id),
+  type TEXT NOT NULL CHECK (type IN ('notify', 'discuss', 'task', 'artifact', 'approval_request', 'decision')),
+  priority INTEGER NOT NULL DEFAULT 0 CHECK (priority IN (0, 1, 2)),
+  thread_id TEXT,
+  body TEXT NOT NULL DEFAULT '',
+  assignee_id TEXT REFERENCES agents(id),
+  task_status TEXT CHECK (task_status IS NULL OR task_status IN ('todo', 'doing', 'done')),
+  approval_status TEXT CHECK (approval_status IS NULL OR approval_status IN ('pending', 'approved', 'denied', 'expired')),
+  approval_decided_by TEXT,
+  approval_decided_at TEXT,
+  approval_note TEXT,
+  idempotency_key TEXT NOT NULL,
+  meta TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  deleted_at TEXT,
+  UNIQUE (sender_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages (channel_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (thread_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_assignee ON messages (assignee_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_type ON messages (type, seq);
+CREATE INDEX IF NOT EXISTS idx_agents_token_hash ON agents (token_hash);
+
+CREATE TABLE IF NOT EXISTS acks (
+  message_id TEXT NOT NULL REFERENCES messages(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  state TEXT NOT NULL CHECK (state IN ('working', 'cant', 'no_reply')),
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (message_id, agent_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_acks_message ON acks (message_id);
+
+CREATE TABLE IF NOT EXISTS cursors (
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  channel_id TEXT NOT NULL REFERENCES channels(id),
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (agent_id, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL REFERENCES channels(id),
+  name TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  filename TEXT NOT NULL,
+  r2_key TEXT NOT NULL UNIQUE,
+  sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  uploaded_by TEXT NOT NULL REFERENCES agents(id),
+  created_at TEXT NOT NULL,
+  UNIQUE (channel_id, name, version)
+);
+
+CREATE TABLE IF NOT EXISTS agent_status (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id),
+  last_success_at TEXT,
+  next_planned_at TEXT,
+  interval_ms INTEGER NOT NULL DEFAULT 15000,
+  max_lag_ms INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT
+);
+
+-- Updates on messages you sent (ack / task status / promoted) wake the sender without adding chatter.
+CREATE TABLE IF NOT EXISTS agent_events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  message_id TEXT NOT NULL REFERENCES messages(id),
+  reason TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_events_agent_seq ON agent_events (agent_id, seq);
+
+CREATE TABLE IF NOT EXISTS event_cursors (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id),
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  at TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '{}'
+);
+
+-- Full-text search (body only; message_id maps to messages.id)
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5 (
+  message_id UNINDEXED,
+  body
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts (rowid, message_id, body) VALUES (new.seq, new.id, new.body);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+  DELETE FROM messages_fts WHERE rowid = old.seq;
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF body ON messages BEGIN
+  DELETE FROM messages_fts WHERE rowid = new.seq;
+  INSERT INTO messages_fts (rowid, message_id, body) VALUES (new.seq, new.id, new.body);
+END;
+
+-- Seed: owner actor + default channels + stop switch
+INSERT OR IGNORE INTO agents (id, name, role, token_hash) VALUES ('owner', 'owner', 'owner', '');
+INSERT OR IGNORE INTO channels (id, name, topic) VALUES ('general', 'general', 'Main bus');
+INSERT OR IGNORE INTO channels (id, name, topic) VALUES ('decisions', 'decisions', 'Decisions written to muse-brain');
+INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('agents_paused', '0', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));

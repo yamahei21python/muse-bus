@@ -1,0 +1,221 @@
+#!/usr/bin/env node
+// muse-bus hook: polls GET /api/signal every ~15s (with jitter), reports heartbeat,
+// and runs --wake-cmd only when the signal changes and there is something to do.
+//
+// Zero dependencies. Node >= 18 (global fetch).
+//
+// Usage:
+//   node hooks/muse-hook.mjs --base-url https://muse-bus.example.workers.dev \
+//     --token "$MUSE_BUS_TOKEN" --agent muse-mac --wake-cmd "$HOME/bin/wake-macmuse"
+//
+// Env fallbacks: MUSE_BUS_URL, MUSE_BUS_TOKEN, MUSE_AGENT, MUSE_WAKE_CMD, MUSE_INTERVAL, MUSE_JITTER
+// Flags: --interval 15 --jitter 3 --once --dry-run --verbose
+
+import { spawn } from 'node:child_process';
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (!a.startsWith('--')) continue;
+    const eq = a.indexOf('=');
+    if (eq > 0) {
+      out[a.slice(2, eq)] = a.slice(eq + 1);
+      continue;
+    }
+    const key = a.slice(2);
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith('--')) {
+      out[key] = true;
+    } else {
+      out[key] = next;
+      i++;
+    }
+  }
+  return out;
+}
+
+const args = parseArgs(process.argv.slice(2));
+const baseUrl = String(args['base-url'] || process.env.MUSE_BUS_URL || '').replace(/\/+$/, '');
+const token = String(args.token || process.env.MUSE_BUS_TOKEN || '');
+const agent = String(args.agent || process.env.MUSE_AGENT || '');
+const intervalSec = Math.max(1, Number(args.interval || process.env.MUSE_INTERVAL || 15));
+const jitterSec = Math.max(0, Number(args.jitter ?? process.env.MUSE_JITTER ?? 3));
+const wakeCmd = String(args['wake-cmd'] || process.env.MUSE_WAKE_CMD || '');
+const once = args.once === true || args.once === 'true';
+const dryRun = args['dry-run'] === true || args['dry-run'] === 'true';
+const verbose = args.verbose === true || args.verbose === 'true';
+
+function log(msg) {
+  const ts = new Date().toISOString();
+  console.log(`[muse-hook ${ts}] ${msg}`);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function httpJson(method, path, body, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = { authorization: `Bearer ${token}` };
+    const init = { method, headers, signal: controller.signal };
+    if (body !== undefined) {
+      headers['content-type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    const res = await fetch(baseUrl + path, init);
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+    if (!res.ok || (data && data.ok === false)) {
+      const msg = (data && (data.message || (data.errors && data.errors.join(', ')))) || `HTTP ${res.status}`;
+      const err = new Error(`${method} ${path}: ${msg}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+let lastWokeKey = null;
+let wakeInFlight = false;
+let pendingWakeSignal = null;
+let stopping = false;
+
+function runWake(signal) {
+  if (!wakeCmd) {
+    log('signal changed but --wake-cmd is not configured; skipping wake');
+    lastWokeKey = signal.key;
+    return Promise.resolve();
+  }
+  if (wakeInFlight) {
+    pendingWakeSignal = signal;
+    return Promise.resolve();
+  }
+  wakeInFlight = true;
+  lastWokeKey = signal.key;
+  log(`wake: unread=${signal.unread} required_acks=${signal.required_acks} updates=${signal.updates ?? 0} highest=${signal.highest_priority} key=${String(signal.key || '').slice(0, 12)}`);
+  const env = {
+    ...process.env,
+    MUSE_AGENT: agent,
+    MUSE_BUS_URL: baseUrl,
+    MUSE_BUS_TOKEN: token,
+    MUSE_SIGNAL: JSON.stringify(signal),
+    MUSE_SIGNAL_KEY: String(signal.key || ''),
+    MUSE_UNREAD: String(signal.unread ?? 0),
+    MUSE_REQUIRED_ACKS: String(signal.required_acks ?? 0),
+    MUSE_UPDATES: String(signal.updates ?? 0),
+    MUSE_HIGHEST_PRIORITY: String(signal.highest_priority ?? ''),
+  };
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (msg) => {
+      if (settled) return;
+      settled = true;
+      wakeInFlight = false;
+      if (msg) log(msg);
+      const next = pendingWakeSignal;
+      pendingWakeSignal = null;
+      if (next && !stopping && next.key !== lastWokeKey) {
+        resolve(runWake(next));
+      } else {
+        resolve();
+      }
+    };
+    const child = spawn('/bin/sh', ['-c', wakeCmd], { env, stdio: 'inherit' });
+    child.on('error', (err) => finish(`wake spawn error: ${err.message}`));
+    child.on('exit', (code, sig) => finish(`wake finished code=${code}${sig ? ` sig=${sig}` : ''}`));
+  });
+}
+
+function maybeWake(signal) {
+  if (signal.paused) {
+    if (verbose) log('paused: skip wake');
+    return Promise.resolve();
+  }
+  const interesting = Number(signal.unread || 0) > 0 || Number(signal.required_acks || 0) > 0 || Number(signal.updates || 0) > 0;
+  if (!interesting) {
+    if (lastWokeKey !== signal.key) lastWokeKey = signal.key;
+    return Promise.resolve();
+  }
+  if (signal.key === lastWokeKey) return Promise.resolve();
+  return runWake(signal);
+}
+
+function nextSleepMs() {
+  const base = intervalSec * 1000;
+  const jitter = Math.floor(Math.random() * (jitterSec * 1000 + 1));
+  return base + jitter;
+}
+
+async function pollOnce() {
+  let signal;
+  try {
+    signal = await httpJson('GET', '/api/signal');
+  } catch (err) {
+    log(`poll failed: ${err.message}`);
+    return { ok: false };
+  }
+
+  const now = Date.now();
+  const sleepMs = nextSleepMs();
+  const nextPlannedAt = new Date(now + sleepMs).toISOString();
+
+  if (!dryRun) {
+    try {
+      await httpJson('POST', '/api/heartbeat', {
+        last_success_at: new Date(now).toISOString(),
+        next_planned_at: nextPlannedAt,
+        interval_ms: Math.round(intervalSec * 1000),
+      });
+    } catch (err) {
+      log(`heartbeat failed: ${err.message}`);
+    }
+  }
+
+  if (verbose || once || dryRun) {
+    log(`signal unread=${signal.unread ?? 0} required_acks=${signal.required_acks ?? 0} updates=${signal.updates ?? 0} highest=${signal.highest_priority ?? 'null'} paused=${!!signal.paused} key=${String(signal.key || '').slice(0, 12)}`);
+  }
+  if (dryRun) {
+    console.log(JSON.stringify(signal, null, 2));
+    return { ok: true, sleepMs, signal };
+  }
+
+  const wakePromise = maybeWake(signal);
+  if (once) await wakePromise;
+  return { ok: true, sleepMs, signal };
+}
+
+async function main() {
+  if (!baseUrl || !token) {
+    console.error('muse-hook: --base-url and --token are required (or MUSE_BUS_URL / MUSE_BUS_TOKEN)');
+    process.exit(2);
+  }
+  if (!agent) {
+    console.error('muse-hook: --agent is required (or MUSE_AGENT)');
+    process.exit(2);
+  }
+  if (!dryRun && !wakeCmd) log('warning: --wake-cmd not set; signal will be polled but no agent is woken');
+
+  process.on('SIGINT', () => { stopping = true; log('SIGINT: exit'); process.exit(0); });
+  process.on('SIGTERM', () => { stopping = true; log('SIGTERM: exit'); process.exit(0); });
+
+  log(`start base=${baseUrl} agent=${agent} interval=${intervalSec}s jitter=${jitterSec}s wake=${wakeCmd ? 'yes' : 'no'}${once ? ' once' : ''}${dryRun ? ' dry-run' : ''}`);
+
+  if (once) {
+    const r = await pollOnce();
+    process.exit(r.ok ? 0 : 1);
+  }
+
+  while (!stopping) {
+    const r = await pollOnce();
+    const wait = r.ok ? r.sleepMs : Math.min(60000, Math.max(2000, intervalSec * 1000 * 2));
+    await sleep(wait);
+  }
+}
+
+main();

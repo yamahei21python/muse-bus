@@ -1,0 +1,631 @@
+#!/usr/bin/env node
+// End-to-end smoke test against a running muse-bus (local `wrangler dev` or deployed).
+// Usage: node scripts/smoke.mjs [baseUrl] [ownerToken]
+//   baseUrl default http://127.0.0.1:8787, ownerToken default dev-owner-token
+
+import { createHash, randomUUID } from 'node:crypto';
+
+const base = (process.argv[2] || 'http://127.0.0.1:8787').replace(/\/+$/, '');
+const ownerToken = process.argv[3] || 'dev-owner-token';
+
+let passed = 0;
+const failures = [];
+
+function check(name, cond, detail) {
+  if (cond) {
+    passed++;
+    console.log(`PASS ${name}`);
+  } else {
+    failures.push(name);
+    console.log(`FAIL ${name}${detail !== undefined ? ' :: ' + JSON.stringify(detail) : ''}`);
+  }
+}
+
+async function call(method, path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+  if (opts.cookie) headers.cookie = opts.cookie;
+  const init = { method, headers };
+  if (opts.body !== undefined) {
+    if (opts.body instanceof Uint8Array) {
+      init.body = opts.body;
+    } else {
+      headers['content-type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+  }
+  const res = await fetch(base + path, init);
+  if (opts.raw) return { status: res.status, res, headers: res.headers };
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+  return { status: res.status, json, headers: res.headers };
+}
+
+function sha256Hex(data) {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+async function baselineRead(token, channels) {
+  for (const c of channels) {
+    const tail = await call('GET', `/api/messages?channel=${encodeURIComponent(c.id)}&tail=1&limit=1`, { token });
+    const msgs = (tail.json && tail.json.messages) || [];
+    const latest = msgs.length ? msgs[msgs.length - 1].seq : 0;
+    if (latest > 0) {
+      await call('POST', '/api/cursors', { token, body: { channel_id: c.id, last_seq: latest } });
+    }
+  }
+}
+
+async function openWs(channel, token) {
+  const u = new URL(base);
+  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  u.pathname = '/api/ws';
+  u.search = `?channel=${encodeURIComponent(channel)}`;
+  const events = [];
+  const ws = new WebSocket(u.toString(), ['muse-bus', `bearer.${token}`]);
+  ws.addEventListener('message', (ev) => {
+    try { events.push(JSON.parse(ev.data)); } catch { /* ignore */ }
+  });
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('ws open timeout')), 5000);
+    ws.addEventListener('open', () => { clearTimeout(t); resolve(); });
+    ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('ws error')); });
+  });
+  return { ws, events };
+}
+
+async function waitFor(fn, timeoutMs = 3000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const v = fn();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return null;
+}
+
+async function main() {
+  const health = await call('GET', '/health');
+  check('health', health.status === 200 && health.json && health.json.ok === true, health);
+
+  // --- owner login (cookie) ---
+  const badLogin = await call('POST', '/api/owner/login', { body: { token: 'wrong-token' } });
+  check('owner login rejects wrong token', badLogin.status === 401);
+  const login = await call('POST', '/api/owner/login', { body: { token: ownerToken } });
+  const setCookie = login.headers.get('set-cookie') || '';
+  const cookie = setCookie.split(';')[0];
+  check('owner login sets cookie', login.status === 200 && cookie.startsWith('muse_owner='), { status: login.status, setCookie });
+  const meCookie = await call('GET', '/api/owner/me', { cookie });
+  check('owner cookie auth works', meCookie.status === 200 && meCookie.json.owner === true);
+
+  // --- setup + tokens ---
+  const setup = await call('POST', '/api/setup', { token: ownerToken, body: {} });
+  check('setup succeeds', setup.status === 200 && setup.json && setup.json.ok === true, setup.json);
+  const tokens = {};
+  for (const a of (setup.json && setup.json.agents) || []) {
+    if (a.token) tokens[a.id] = a.token;
+  }
+  for (const id of ['muse-mac', 'muse-oppo', 'muse-x']) {
+    if (!tokens[id]) {
+      const rot = await call('POST', `/api/agents/${id}/rotate`, { token: ownerToken });
+      check(`rotate ${id} for token`, rot.status === 200 && typeof rot.json.token === 'string', rot.json);
+      tokens[id] = rot.json.token;
+    }
+  }
+  const MAC = tokens['muse-mac'];
+  const OPPO = tokens['muse-oppo'];
+  const X = tokens['muse-x'];
+  check('all three agent tokens available', !!(MAC && OPPO && X));
+
+  // --- fresh channel ---
+  const channelId = 'smoke-' + randomUUID().replace(/-/g, '').slice(0, 8);
+  const chCreate = await call('POST', '/api/channels', { token: ownerToken, body: { id: channelId, topic: 'smoke test' } });
+  check('create channel', chCreate.status === 201, chCreate.json);
+
+  const channelsRes = await call('GET', '/api/channels', { token: ownerToken });
+  const channels = (channelsRes.json && channelsRes.json.channels) || [];
+  await baselineRead(OPPO, channels);
+  await baselineRead(X, channels);
+
+  // --- WebSocket fanout ---
+  let wsHandle = null;
+  try {
+    wsHandle = await openWs(channelId, ownerToken);
+    check('websocket connects', !!wsHandle);
+  } catch (err) {
+    check('websocket connects', false, String(err && err.message));
+  }
+
+  // --- discuss + idempotency ---
+  const key1 = 'smoke-' + randomUUID();
+  const body1 = 'smoke discuss alpha-' + randomUUID().slice(0, 8);
+  const m1 = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'discuss', body: body1, idempotency_key: key1 },
+  });
+  check('send discuss (201)', m1.status === 201 && m1.json.message && m1.json.deduplicated === false, m1.json);
+  const discussId = m1.json && m1.json.message ? m1.json.message.id : '';
+
+  const m1dup = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'discuss', body: body1, idempotency_key: key1 },
+  });
+  check(
+    'idempotent retry dedup',
+    m1dup.status === 200 && m1dup.json.deduplicated === true && m1dup.json.message.id === discussId,
+    m1dup.json,
+  );
+
+  if (wsHandle) {
+    const pushed = await waitFor(() => wsHandle.events.find((e) => e.kind === 'message' && e.message && e.message.id === discussId));
+    check('websocket receives live message', !!pushed);
+    wsHandle.ws.close();
+  }
+
+  // --- signal / unread / cursor ---
+  const sigOpp0 = await call('GET', '/api/signal', { token: OPPO });
+  check(
+    'oppo signal sees unread + required fields',
+    sigOpp0.status === 200 && sigOpp0.json.unread >= 1 && sigOpp0.json.channels.some((c) => c.channel_id === channelId && c.unread >= 1) && typeof sigOpp0.json.key === 'string',
+    sigOpp0.json,
+  );
+  const unreadOpp = await call('GET', '/api/messages?unread=1&limit=50', { token: OPPO });
+  const unreadIds = ((unreadOpp.json && unreadOpp.json.messages) || []).map((m) => m.id);
+  check('unread endpoint includes discuss', unreadOpp.status === 200 && unreadIds.includes(discussId));
+  await call('POST', '/api/cursors', { token: OPPO, body: { channel_id: channelId, last_seq: m1.json.message.seq } });
+  const sigOpp1 = await call('GET', '/api/signal', { token: OPPO });
+  check(
+    'cursor advance clears unread',
+    sigOpp1.status === 200 && sigOpp1.json.channels.find((c) => c.channel_id === channelId).unread === 0,
+    sigOpp1.json,
+  );
+  const cursorBack = await call('POST', '/api/cursors', { token: OPPO, body: { channel_id: channelId, last_seq: 0 } });
+  const sigOpp2 = await call('GET', '/api/signal', { token: OPPO });
+  check(
+    'cursor cannot move backwards',
+    cursorBack.status === 200 && sigOpp2.json.channels.find((c) => c.channel_id === channelId).unread === 0,
+    cursorBack.json,
+  );
+
+  // --- thread + loop guard ---
+  const root = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'discuss', body: 'loop-root', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('thread root created', root.status === 201, root.json);
+  const rootId = root.json.message.id;
+  let agentSuccess = 1; // root counts
+  let blocked = null;
+  for (let i = 0; i < 15; i++) {
+    const token = i % 2 === 0 ? OPPO : MAC;
+    const r = await call('POST', '/api/messages', {
+      token,
+      body: {
+        channel_id: channelId,
+        type: 'discuss',
+        body: 'loop reply ' + i,
+        thread_id: rootId,
+        idempotency_key: 'smoke-' + randomUUID(),
+      },
+    });
+    if (r.status === 201) agentSuccess++;
+    else { blocked = r; break; }
+  }
+  check(
+    'autonomous loop limit blocks after 10 agent messages',
+    agentSuccess === 10 && blocked && blocked.status === 429 && blocked.json.error === 'autonomous_loop_limit',
+    { agentSuccess, blocked: blocked && blocked.json },
+  );
+  const ownerReply = await call('POST', '/api/messages', {
+    token: ownerToken,
+    body: { channel_id: channelId, type: 'discuss', body: 'owner chimes in', thread_id: rootId, idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('owner can post in capped thread', ownerReply.status === 201, ownerReply.json);
+  const afterOwner = await call('POST', '/api/messages', {
+    token: OPPO,
+    body: { channel_id: channelId, type: 'discuss', body: 'after owner', thread_id: rootId, idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('owner reply resets loop guard', afterOwner.status === 201, afterOwner.json);
+  const threadView = await call('GET', `/api/messages?thread=${rootId}`, { token: X });
+  check('thread view includes root + replies', threadView.status === 200 && threadView.json.messages.length >= 12, { n: threadView.json.messages && threadView.json.messages.length });
+
+  // --- validation failures ---
+  const badNotify = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'notify', body: 'wake', assignee_id: 'muse-oppo', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('notify without pointer rejected', badNotify.status === 400 && (badNotify.json.errors || []).includes('notify_needs_pointer'), badNotify.json);
+  const badTask = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'task', body: 'x', task_status: 'todo', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('task without assignee rejected', badTask.status === 400 && (badTask.json.errors || []).includes('assignee_required'), badTask.json);
+  const chattyTask = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'task', body: 'x', assignee_id: 'muse-oppo', task_status: 'todo', meta: { chat: 'hi' }, idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('task chat meta rejected by type', chattyTask.status === 400 && (chattyTask.json.errors || []).includes('meta_key_not_allowed:chat'), chattyTask.json);
+  const longTask = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'task', body: 'x'.repeat(281), assignee_id: 'muse-oppo', task_status: 'todo', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('task body > 280 rejected', longTask.status === 400 && (longTask.json.errors || []).includes('body_too_long'), longTask.json);
+  const multilineDecision = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'decision', body: 'line1\nline2', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('multiline decision rejected', multilineDecision.status === 400 && (multilineDecision.json.errors || []).includes('decision_must_be_single_line'), multilineDecision.json);
+
+  // --- task + ack lifecycle ---
+  const sigBefore = await call('GET', '/api/signal', { token: OPPO });
+  const pendingBefore = sigBefore.json.pending_tasks;
+  const task = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'task', body: 'prepare things', assignee_id: 'muse-oppo', task_status: 'todo', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('task created', task.status === 201 && task.json.message.task_status === 'todo', task.json);
+  const taskId = task.json.message.id;
+  const sigTask = await call('GET', '/api/signal', { token: OPPO });
+  check(
+    'signal flags required ack + pending task',
+    sigTask.json.required_ack_ids.includes(taskId) && sigTask.json.pending_tasks === pendingBefore + 1,
+    { required: sigTask.json.required_ack_ids, pending: sigTask.json.pending_tasks, pendingBefore },
+  );
+
+  const ackWrongAgent = await call('POST', `/api/messages/${taskId}/ack`, { token: X, body: { state: 'working' } });
+  check('non-assignee ack rejected', ackWrongAgent.status === 403 && ackWrongAgent.json.error === 'task_ack_assignee_only', ackWrongAgent.json);
+  const ackNoState = await call('POST', `/api/messages/${taskId}/ack`, { token: OPPO, body: {} });
+  check('ack without state rejected', ackNoState.status === 400 && (ackNoState.json.errors || []).includes('ack_state_required'), ackNoState.json);
+  const ackCantNoNote = await call('POST', `/api/messages/${taskId}/ack`, { token: OPPO, body: { state: 'cant' } });
+  check('cant ack without reason rejected', ackCantNoNote.status === 400 && (ackCantNoNote.json.errors || []).includes('cant_requires_reason'), ackCantNoNote.json);
+  const ackWorking = await call('POST', `/api/messages/${taskId}/ack`, { token: OPPO, body: { state: 'working' } });
+  check('ack working accepted', ackWorking.status === 200 && ackWorking.json.ack.state === 'working', ackWorking.json);
+  const macEvents = await call('GET', '/api/events?limit=100', { token: MAC });
+  const ackEvent = ((macEvents.json && macEvents.json.events) || []).find((e) => e.reason === 'ack' && e.message_id === taskId);
+  check(
+    'sender gets ack event with updated message',
+    macEvents.status === 200 &&
+      !!ackEvent &&
+      !!ackEvent.message &&
+      ackEvent.message.task_status === 'doing' &&
+      ackEvent.message.acks.some((a) => a.state === 'working'),
+    macEvents.json,
+  );
+  const maxEventSeq = ((macEvents.json && macEvents.json.events) || []).reduce((mx, e) => Math.max(mx, e.seq), 0);
+  const seen = await call('POST', '/api/events/seen', { token: MAC, body: { last_seq: maxEventSeq } });
+  check('event cursor advances', seen.status === 200 && seen.json.cursor.last_seq === maxEventSeq, seen.json);
+  const sigMacAfterSeen = await call('GET', '/api/signal', { token: MAC });
+  check('signal updates cleared after seen', sigMacAfterSeen.json.updates === 0, { updates: sigMacAfterSeen.json.updates });
+  const taskAfterAck = await call('GET', `/api/messages/${taskId}`, { token: OPPO });
+  check(
+    'working ack auto-moves task todo -> doing',
+    taskAfterAck.status === 200 && taskAfterAck.json.message.task_status === 'doing' && taskAfterAck.json.message.acks.length === 1,
+    taskAfterAck.json,
+  );
+  const ackCant = await call('POST', `/api/messages/${taskId}/ack`, { token: OPPO, body: { state: 'cant', note: 'blocked on X' } });
+  check('cant ack with reason accepted', ackCant.status === 200 && ackCant.json.ack.state === 'cant' && ackCant.json.ack.note === 'blocked on X', ackCant.json);
+  const taskDone = await call('POST', `/api/messages/${taskId}/task`, { token: OPPO, body: { status: 'done' } });
+  check('assignee marks task done', taskDone.status === 200 && taskDone.json.message.task_status === 'done', taskDone.json);
+  const sigMacTaskUpdate = await call('GET', '/api/signal', { token: MAC });
+  check(
+    'task status change reaches sender via updates',
+    sigMacTaskUpdate.json.updates >= 1 &&
+      sigMacTaskUpdate.json.update_items.some((e) => e.message_id === taskId && e.reason === 'task'),
+    sigMacTaskUpdate.json,
+  );
+  const macEvents2 = await call('GET', '/api/events?limit=100', { token: MAC });
+  const ev2max = ((macEvents2.json && macEvents2.json.events) || []).reduce((mx, e) => Math.max(mx, e.seq), 0);
+  if (ev2max > maxEventSeq) await call('POST', '/api/events/seen', { token: MAC, body: { last_seq: ev2max } });
+  const taskDoneByWrong = await call('POST', `/api/messages/${taskId}/task`, { token: X, body: { status: 'todo' } });
+  check('non-assignee task update rejected', taskDoneByWrong.status === 403, taskDoneByWrong.json);
+  const sigAfterTask = await call('GET', '/api/signal', { token: OPPO });
+  check('pending task count back to baseline', sigAfterTask.json.pending_tasks === pendingBefore, { after: sigAfterTask.json.pending_tasks, pendingBefore });
+
+  // --- approval flow ---
+  const approval = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'approval_request', body: 'approve smoke deploy?', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check(
+    'approval_request created (pending, assignee owner, priority 1)',
+    approval.status === 201 && approval.json.message.approval_status === 'pending' && approval.json.message.assignee_id === 'owner' && approval.json.message.priority === 1,
+    approval.json,
+  );
+  const approvalId = approval.json.message.id;
+  const statusPending = await call('GET', '/api/status', { token: ownerToken });
+  check(
+    'owner status lists pending approval',
+    statusPending.status === 200 && statusPending.json.pending_approvals.some((p) => p.id === approvalId),
+    statusPending.json,
+  );
+  const agentDecide = await call('POST', `/api/approvals/${approvalId}/decision`, { token: OPPO, body: { decision: 'approved' } });
+  check('agent token cannot decide approval', agentDecide.status === 403 && agentDecide.json.error === 'owner_only', agentDecide.json);
+  const agentAckApproval = await call('POST', `/api/messages/${approvalId}/ack`, { token: OPPO, body: { state: 'no_reply' } });
+  check('agent cannot ack owner approval_request', agentAckApproval.status === 403 && agentAckApproval.json.error === 'approval_owner_only', agentAckApproval.json);
+  const ownerDecide = await call('POST', `/api/approvals/${approvalId}/decision`, { token: ownerToken, body: { decision: 'approved', note: 'ok go' } });
+  check(
+    'owner approves (cookie/token) + requester notify',
+    ownerDecide.status === 200 && ownerDecide.json.message.approval_status === 'approved' && ownerDecide.json.notification && ownerDecide.json.notification.assignee_id === 'muse-mac',
+    ownerDecide.json,
+  );
+  const redecide = await call('POST', `/api/approvals/${approvalId}/decision`, { token: ownerToken, body: { decision: 'denied' } });
+  check('second decision returns 409', redecide.status === 409 && redecide.json.error === 'already_decided', redecide.json);
+  const macSignal = await call('GET', '/api/signal', { token: MAC });
+  const notifId = ownerDecide.json.notification && ownerDecide.json.notification.id;
+  check('requester signal flags approval notify ack', macSignal.json.required_ack_ids.includes(notifId), macSignal.json.required_ack_ids);
+  const macUnread = await call('GET', '/api/messages?unread=1&limit=50', { token: MAC });
+  const notifMsg = ((macUnread.json && macUnread.json.messages) || []).find((m) => m.id === notifId);
+  check(
+    'requester unread includes notify with pointer',
+    !!notifMsg && notifMsg.assignee_id === 'muse-mac' && notifMsg.pointer === `message:${approvalId}`,
+    notifMsg,
+  );
+  const ackNotif = await call('POST', `/api/messages/${notifId}/ack`, { token: MAC, body: { state: 'no_reply' } });
+  check('requester acks notify no_reply', ackNotif.status === 200 && ackNotif.json.ack.state === 'no_reply', ackNotif.json);
+
+  // --- decision / copied / promote ---
+  const decisionByOther = await call('POST', '/api/messages', {
+    token: OPPO,
+    body: { channel_id: channelId, type: 'decision', body: 'not allowed', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('non-writer decision rejected', decisionByOther.status === 403 && decisionByOther.json.error === 'decision_writer_only', decisionByOther.json);
+  const decision = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'decision', body: 'adopt muse-bus for the three muses', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('writer decision accepted', decision.status === 201 && decision.json.message.type === 'decision', decision.json);
+  const decisionId = decision.json.message.id;
+  const copiedBad = await call('POST', `/api/messages/${discussId}/copied`, { token: MAC, body: { ref: 'x' } });
+  check('copied mark only on decision', copiedBad.status === 400 && copiedBad.json.error === 'only_decision_can_be_marked_copied', copiedBad.json);
+  const copiedByOther = await call('POST', `/api/messages/${decisionId}/copied`, { token: OPPO, body: { ref: 'x' } });
+  check('non-writer copied mark rejected', copiedByOther.status === 403, copiedByOther.json);
+  const copiedOk = await call('POST', `/api/messages/${decisionId}/copied`, { token: MAC, body: { ref: 'muse-brain@abc123:decisions.md#L1' } });
+  check(
+    'copied mark recorded',
+    copiedOk.status === 200 && copiedOk.json.message.meta.copied && copiedOk.json.message.meta.copied.ref === 'muse-brain@abc123:decisions.md#L1',
+    copiedOk.json,
+  );
+
+  const promoteSrc = await call('POST', '/api/messages', {
+    token: OPPO,
+    body: { channel_id: channelId, type: 'discuss', body: 'we should standardize on one bus for muses', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('promote source created', promoteSrc.status === 201, promoteSrc.json);
+  const promoteSrcId = promoteSrc.json.message.id;
+  const promoteByOther = await call('POST', `/api/messages/${promoteSrcId}/promote`, { token: OPPO, body: {} });
+  check('non-writer promote rejected', promoteByOther.status === 403, promoteByOther.json);
+  const promoted = await call('POST', `/api/messages/${promoteSrcId}/promote`, { token: MAC, body: {} });
+  check(
+    'promote creates decision with source_id + marks source',
+    promoted.status === 201 && promoted.json.message.type === 'decision' && promoted.json.message.meta.source_id === promoteSrcId,
+    promoted.json,
+  );
+  const srcAfter = await call('GET', `/api/messages/${promoteSrcId}`, { token: OPPO });
+  check('source meta.promoted_to set', srcAfter.status === 200 && srcAfter.json.message.meta.promoted_to === promoted.json.message.id, srcAfter.json);
+  const promotedAgain = await call('POST', `/api/messages/${promoteSrcId}/promote`, { token: MAC, body: {} });
+  check(
+    'promote retry is deduplicated',
+    promotedAgain.status === 200 && promotedAgain.json.deduplicated === true && promotedAgain.json.message.id === promoted.json.message.id,
+    promotedAgain.json,
+  );
+  const oppoEvents = await call('GET', '/api/events?limit=100', { token: OPPO });
+  check(
+    'source sender gets promoted event',
+    oppoEvents.status === 200 && (oppoEvents.json.events || []).some((e) => e.reason === 'promoted' && e.message_id === promoteSrcId),
+    oppoEvents.json,
+  );
+  const promoteSrc2 = await call('POST', '/api/messages', {
+    token: OPPO,
+    body: { channel_id: channelId, type: 'discuss', body: 'promote then delete decision', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  const p2 = await call('POST', `/api/messages/${promoteSrc2.json.message.id}/promote`, { token: MAC, body: {} });
+  const delDec = await call('DELETE', `/api/messages/${p2.json.message.id}`, { token: ownerToken });
+  const p2again = await call('POST', `/api/messages/${promoteSrc2.json.message.id}/promote`, { token: MAC, body: {} });
+  check(
+    'promote works again if previous decision was tombstoned',
+    delDec.status === 200 && p2again.status === 201 && p2again.json.message.id !== p2.json.message.id,
+    { del: delDec.status, again: p2again.json },
+  );
+
+  // --- artifacts ---
+  const artName = 'spec';
+  const artV1 = Buffer.from('# spec v1\n' + randomUUID(), 'utf8');
+  const artPath1 = `/api/artifacts/${channelId}/${artName}/v1/spec.md`;
+  const put1 = await call('PUT', artPath1, {
+    token: MAC,
+    body: new Uint8Array(artV1),
+    headers: { 'content-type': 'text/markdown' },
+  });
+  check(
+    'artifact upload v1 (201)',
+    put1.status === 201 && put1.json.artifact.sha256 === sha256Hex(artV1) && put1.json.artifact.size === artV1.length,
+    put1.json,
+  );
+  const put1Dup = await call('PUT', artPath1, {
+    token: MAC,
+    body: new Uint8Array(artV1),
+    headers: { 'content-type': 'text/markdown' },
+  });
+  check('artifact identical re-upload dedup', put1Dup.status === 200 && put1Dup.json.deduplicated === true, put1Dup.json);
+  const put1Diff = await call('PUT', artPath1, {
+    token: OPPO,
+    body: new Uint8Array(Buffer.from('different content', 'utf8')),
+    headers: { 'content-type': 'text/markdown' },
+  });
+  check('artifact overwrite blocked (409)', put1Diff.status === 409 && put1Diff.json.error === 'artifact_version_immutable', put1Diff.json);
+  const getArt = await call('GET', artPath1, { cookie, raw: true });
+  const getArtBytes = Buffer.from(await getArt.res.arrayBuffer());
+  check(
+    'artifact download via owner cookie matches bytes',
+    getArt.status === 200 && getArtBytes.equals(artV1) && getArt.headers.get('x-content-sha256') === sha256Hex(artV1),
+    { status: getArt.status, len: getArtBytes.length },
+  );
+  const getArtAgent = await call('GET', artPath1, { token: X, raw: true });
+  check('artifact download via agent token', getArtAgent.status === 200);
+  const artV2 = Buffer.from('spec v2 content', 'utf8');
+  const put2 = await call('PUT', `/api/artifacts/${channelId}/${artName}/v2/spec.md`, {
+    token: MAC,
+    body: new Uint8Array(artV2),
+    headers: { 'content-type': 'text/markdown' },
+  });
+  check('artifact v2 upload', put2.status === 201, put2.json);
+  const artMsg = await call('POST', '/api/messages', {
+    token: MAC,
+    body: {
+      channel_id: channelId,
+      type: 'artifact',
+      artifact: { name: artName, version: 1, filename: 'spec.md' },
+      body: 'spec v1',
+      idempotency_key: 'smoke-' + randomUUID(),
+    },
+  });
+  check(
+    'artifact message resolves metadata',
+    artMsg.status === 201 && artMsg.json.message.meta.sha256 === sha256Hex(artV1) && artMsg.json.message.meta.version === 1 && !!artMsg.json.message.meta.r2_key,
+    artMsg.json,
+  );
+  const artMissing = await call('POST', '/api/messages', {
+    token: MAC,
+    body: {
+      channel_id: channelId,
+      type: 'artifact',
+      artifact: { name: 'nope', version: 1, filename: 'nope.bin' },
+      idempotency_key: 'smoke-' + randomUUID(),
+    },
+  });
+  check('artifact message for missing upload rejected', artMissing.status === 400 && artMissing.json.error === 'artifact_not_uploaded', artMissing.json);
+  const artExternal = await call('POST', '/api/messages', {
+    token: OPPO,
+    body: {
+      channel_id: channelId,
+      type: 'artifact',
+      pointer: 'https://box.example/share/xyz',
+      body: 'external box artifact',
+      meta: { name: 'evil', version: 1, filename: 'x', sha256: 'deadbeef', lineage: 'ok' },
+      idempotency_key: 'smoke-' + randomUUID(),
+    },
+  });
+  check(
+    'artifact message with external pointer accepted + client artifact meta stripped',
+    artExternal.status === 201 &&
+      artExternal.json.message.pointer === 'https://box.example/share/xyz' &&
+      artExternal.json.message.meta.name === undefined &&
+      artExternal.json.message.meta.sha256 === undefined &&
+      artExternal.json.message.meta.lineage === 'ok',
+    artExternal.json,
+  );
+
+  // --- pause switch ---
+  const pauseOn = await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: true } });
+  check('owner pauses', pauseOn.status === 200 && pauseOn.json.paused === true, pauseOn.json);
+  const blockedSend = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'discuss', body: 'should be blocked', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('agent send blocked while paused (423)', blockedSend.status === 423 && blockedSend.json.error === 'agents_paused', blockedSend.json);
+  const ownerSendPaused = await call('POST', '/api/messages', {
+    token: ownerToken,
+    body: { channel_id: channelId, type: 'discuss', body: 'owner still talks', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('owner send allowed while paused', ownerSendPaused.status === 201, ownerSendPaused.json);
+  const sigPaused = await call('GET', '/api/signal', { token: MAC });
+  check('signal reports paused', sigPaused.json.paused === true);
+  const pauseOff = await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: false } });
+  check('owner resumes', pauseOff.status === 200 && pauseOff.json.paused === false, pauseOff.json);
+  const sendAfterResume = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'discuss', body: 'back online', idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('agent send works after resume', sendAfterResume.status === 201, sendAfterResume.json);
+
+  // --- search + tombstone ---
+  const searchToken = 'zqtoken' + randomUUID().replace(/-/g, '').slice(0, 10);
+  const searchMsg = await call('POST', '/api/messages', {
+    token: MAC,
+    body: { channel_id: channelId, type: 'discuss', body: `searchable ${searchToken} content`, idempotency_key: 'smoke-' + randomUUID() },
+  });
+  check('search fixture created', searchMsg.status === 201, searchMsg.json);
+  const searchMsgId = searchMsg.json.message.id;
+  const searchRes = await call('GET', `/api/search?q=${searchToken}`, { token: OPPO });
+  check(
+    'FTS search finds message with snippet',
+    searchRes.status === 200 && (searchRes.json.messages || []).some((m) => m.id === searchMsgId && typeof m.snippet === 'string' && m.snippet.includes(searchToken)),
+    searchRes.json,
+  );
+  const searchOp = await call('GET', '/api/search?q=' + encodeURIComponent(searchToken + ' OR'), { token: OPPO });
+  check(
+    'FTS handles operator words safely (no syntax error)',
+    searchOp.status === 200 && Array.isArray(searchOp.json.messages) && !searchOp.json.messages.some((m) => m.id === searchMsgId),
+    { status: searchOp.status, json: searchOp.json },
+  );
+  const delByAgent = await call('DELETE', `/api/messages/${searchMsgId}`, { token: MAC });
+  check('agent cannot delete', delByAgent.status === 403, delByAgent.json);
+  const delOk = await call('DELETE', `/api/messages/${searchMsgId}`, { token: ownerToken });
+  check('owner tombstone delete', delOk.status === 200, delOk.json);
+  const getDeleted = await call('GET', `/api/messages/${searchMsgId}`, { token: OPPO });
+  check('deleted message returns 404', getDeleted.status === 404);
+  const searchAfterDelete = await call('GET', `/api/search?q=${searchToken}`, { token: OPPO });
+  check(
+    'FTS removes tombstoned message',
+    searchAfterDelete.status === 200 && !(searchAfterDelete.json.messages || []).some((m) => m.id === searchMsgId),
+    searchAfterDelete.json,
+  );
+
+  // --- heartbeat + silent death ---
+  const nowMs = Date.now();
+  const hb1 = await call('POST', '/api/heartbeat', { token: MAC, body: { last_success_at: new Date(nowMs).toISOString(), next_planned_at: new Date(nowMs + 15000).toISOString(), interval_ms: 15000 } });
+  check('heartbeat accepted', hb1.status === 200 && hb1.json.ok === true && typeof hb1.json.grace_ms === 'number', hb1.json);
+  const st1 = await call('GET', '/api/status', { token: ownerToken });
+  const mac1 = (st1.json.agents || []).find((a) => a.id === 'muse-mac');
+  check('status shows agent last success + next planned + alive', !!mac1 && !!mac1.status && mac1.silent.silent === false, mac1);
+  await call('POST', '/api/heartbeat', { token: MAC, body: { last_success_at: new Date(nowMs - 400000).toISOString(), next_planned_at: new Date(nowMs - 400000).toISOString(), interval_ms: 15000 } });
+  const st2 = await call('GET', '/api/status', { token: ownerToken });
+  const mac2 = (st2.json.agents || []).find((a) => a.id === 'muse-mac');
+  check('silent death detected on overdue heartbeat', mac2 && mac2.silent.silent === true && mac2.silent.overdue_ms > 300000, mac2 && mac2.silent);
+  await call('POST', '/api/heartbeat', { token: MAC, body: { last_success_at: new Date().toISOString(), next_planned_at: new Date(Date.now() + 15000).toISOString(), interval_ms: 15000 } });
+  const st3 = await call('GET', '/api/status', { token: ownerToken });
+  const mac3 = (st3.json.agents || []).find((a) => a.id === 'muse-mac');
+  check('silent death clears after fresh heartbeat', mac3 && mac3.silent.silent === false, mac3 && mac3.silent);
+
+  // --- auth boundaries + token rotation/revocation ---
+  const sigOwner = await call('GET', '/api/signal', { token: ownerToken });
+  check('signal rejects owner token', sigOwner.status === 403 && sigOwner.json.error === 'agent_only', sigOwner.json);
+  const statusAgent = await call('GET', '/api/status', { token: MAC });
+  check('status rejects agent token', statusAgent.status === 403 && statusAgent.json.error === 'owner_only', statusAgent.json);
+  const eventsOwner = await call('GET', '/api/events', { token: ownerToken });
+  check('events rejects owner token', eventsOwner.status === 403 && eventsOwner.json.error === 'agent_only', eventsOwner.json);
+  const noAuth = await call('GET', '/api/messages?channel=' + channelId, {});
+  check('missing auth rejected', noAuth.status === 401);
+  const badBearer = await call('GET', '/api/messages?channel=' + channelId, { token: 'mb_deadbeef' });
+  check('bad bearer rejected', badBearer.status === 401);
+
+  const tmpAgent = 'smoke-tmp-' + randomUUID().slice(0, 6);
+  const createdAgent = await call('POST', '/api/agents', { token: ownerToken, body: { name: tmpAgent } });
+  check('create agent returns token once', createdAgent.status === 201 && /^mb_[0-9a-f]+$/.test(createdAgent.json.token || ''), createdAgent.json);
+  const tmpTok1 = createdAgent.json.token;
+  const tokCheck1 = await call('GET', '/api/channels', { token: tmpTok1 });
+  check('new agent token works', tokCheck1.status === 200);
+  const rotated = await call('POST', `/api/agents/${tmpAgent}/rotate`, { token: ownerToken });
+  const tmpTok2 = rotated.json && rotated.json.token;
+  const oldTok = await call('GET', '/api/channels', { token: tmpTok1 });
+  const newTok = await call('GET', '/api/channels', { token: tmpTok2 });
+  check('rotate invalidates old token, new works', oldTok.status === 401 && newTok.status === 200, { old: oldTok.status, neu: newTok.status });
+  const revoked = await call('POST', `/api/agents/${tmpAgent}/revoke`, { token: ownerToken });
+  const revokedTok = await call('GET', '/api/channels', { token: tmpTok2 });
+  check('revoke invalidates token', revoked.status === 200 && revokedTok.status === 401, { revoked: revoked.status, check: revokedTok.status });
+
+  // --- final sanity: unpause ---
+  await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: false } });
+
+  console.log(`\nSMOKE SUMMARY: ${passed} passed, ${failures.length} failed`);
+  if (failures.length) {
+    console.log('FAILED: ' + failures.join(', '));
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error('SMOKE CRASHED:', err && err.stack ? err.stack : err);
+  process.exit(1);
+});

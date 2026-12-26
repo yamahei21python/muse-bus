@@ -1,0 +1,1225 @@
+import {
+  authenticate,
+  buildOwnerCookie,
+  clearOwnerCookie,
+  generateAgentToken,
+  ownerSessionValue,
+  sha256Hex,
+  timingSafeEqual,
+  type Auth,
+} from './auth';
+import * as db from './db';
+import type { AckRow, ArtifactRow, Env, MessageRow } from './types';
+import {
+  advanceCursor,
+  buildFtsQuery,
+  computeGraceMs,
+  computeSilentDeath,
+  updateMaxLagMs,
+  validateAckInput,
+  validateMessageInput,
+  validateTaskStatusInput,
+} from './validate';
+import { renderAppHtml } from './web';
+
+export { Channel } from './channel';
+
+const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
+const CHANNEL_ID_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
+const AGENT_ID_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
+const MESSAGE_ID_RE = /^[A-Za-z0-9_:-]{8,80}$/;
+const ARTIFACT_PATH_RE =
+  /^\/api\/artifacts\/([a-z0-9][a-z0-9_-]{0,40})\/([A-Za-z0-9][A-Za-z0-9._-]{0,79})\/v(\d{1,6})\/([A-Za-z0-9][A-Za-z0-9._-]{0,119})$/;
+
+const INVALID_JSON = Symbol('invalid_json');
+
+function json(data: Record<string, unknown>, status = 200, extraHeaders?: Record<string, string>): Response {
+  const headers = new Headers({ 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  if (extraHeaders) for (const [k, v] of Object.entries(extraHeaders)) headers.set(k, v);
+  return new Response(JSON.stringify(data), { status, headers });
+}
+
+function fail(error: string, message: string, status = 400, extra?: Record<string, unknown>): Response {
+  return json({ ok: false, error, message, ...(extra ?? {}) }, status);
+}
+
+function parseNonNegInt(raw: string | null, fallback: number): number {
+  if (raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.trunc(n);
+}
+
+function clampInt(v: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(v)) return fallback;
+  const n = Math.trunc(v);
+  if (n < min) return min;
+  if (n > max) return max;
+  return n;
+}
+
+async function readJson(request: Request): Promise<Record<string, unknown> | typeof INVALID_JSON> {
+  try {
+    const text = await request.text();
+    if (!text.trim()) return {};
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return INVALID_JSON;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return INVALID_JSON;
+  }
+}
+
+function decisionWriter(env: Env): string {
+  return env.DECISION_WRITER || 'muse-mac';
+}
+
+function maxTurns(env: Env): number {
+  const n = Number.parseInt(env.MAX_AUTONOMOUS_TURNS ?? '10', 10);
+  return Number.isFinite(n) && n > 0 ? n : 10;
+}
+
+function canWriteDecision(auth: Auth, env: Env): boolean {
+  return auth.kind === 'owner' || auth.actor === decisionWriter(env);
+}
+
+async function publish(env: Env, channelId: string, payload: Record<string, unknown>): Promise<void> {
+  try {
+    const stub = env.CHANNEL.get(env.CHANNEL.idFromName(channelId));
+    await stub.fetch('https://channel.internal/publish', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    // D1 is the source of truth; live push failure must not fail the request.
+    console.error('publish failed', channelId, err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function withAcks(env: Env, rows: MessageRow[]) {
+  const acks = await db.getAcksForMessages(env.DB, rows.map((r) => r.id));
+  const map = new Map<string, AckRow[]>();
+  for (const a of acks) {
+    const list = map.get(a.message_id) ?? [];
+    list.push(a);
+    map.set(a.message_id, list);
+  }
+  return rows.map((r) => db.serializeMessage(r, map.get(r.id) ?? []));
+}
+
+async function loadSerializedMessage(env: Env, id: string) {
+  const row = await db.getMessage(env.DB, id);
+  if (!row) return null;
+  return db.serializeMessage(row, await db.listAcks(env.DB, id));
+}
+
+async function publishMessageUpdate(env: Env, messageId: string): Promise<void> {
+  const row = await db.getMessage(env.DB, messageId);
+  if (!row) return;
+  const message = db.serializeMessage(row, await db.listAcks(env.DB, messageId));
+  await publish(env, row.channel_id, { kind: 'message_update', message });
+}
+
+export default {
+  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+    try {
+      return await route(request, env);
+    } catch (err) {
+      console.error('unhandled error', err instanceof Error ? err.stack ?? err.message : String(err));
+      return fail('internal_error', 'internal server error', 500);
+    }
+  },
+} satisfies ExportedHandler<Env>;
+
+async function route(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const method = request.method.toUpperCase();
+  const path = url.pathname;
+
+  if (method === 'GET' && path === '/health') {
+    return json({ ok: true, service: 'muse-bus', time: db.nowIso() });
+  }
+  if (method === 'GET' && path === '/') {
+    return Response.redirect(`${url.origin}/app`, 302);
+  }
+  if (method === 'GET' && (path === '/app' || path === '/app/')) {
+    return new Response(renderAppHtml(), {
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-frame-options': 'DENY',
+        'referrer-policy': 'no-referrer',
+        'content-security-policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+        'x-content-type-options': 'nosniff',
+      },
+    });
+  }
+
+  // --- owner session ---
+  if (path === '/api/owner/login' && method === 'POST') return ownerLogin(request, env, url);
+  if (path === '/api/owner/logout' && method === 'POST') {
+    const secure = url.protocol === 'https:';
+    return json({ ok: true }, 200, { 'set-cookie': clearOwnerCookie(secure) });
+  }
+  if (path === '/api/owner/me' && method === 'GET') {
+    const auth = await authenticate(request, env);
+    if (!auth || auth.kind !== 'owner') return fail('unauthorized', 'owner login required', 401);
+    return json({ ok: true, owner: true });
+  }
+
+  if (!path.startsWith('/api/')) return fail('not_found', 'not found', 404);
+
+  // WebSocket upgrade (cookie, bearer, or bearer subprotocol)
+  if (path === '/api/ws' && method === 'GET') return handleWebSocket(request, env, url);
+
+  const auth = await authenticate(request, env);
+  if (!auth) return fail('unauthorized', 'missing or invalid token', 401);
+
+  // --- channels ---
+  if (path === '/api/channels' && method === 'GET') {
+    return json({ ok: true, channels: await db.listChannels(env.DB) });
+  }
+  if (path === '/api/channels' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return createChannelRoute(request, env);
+  }
+
+  // --- agents / setup (owner only) ---
+  if (path === '/api/setup' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return setupRoute(request, env);
+  }
+  if (path === '/api/agents' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return agentsListRoute(env);
+  }
+  if (path === '/api/agents' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return createAgentRoute(request, env);
+  }
+  const agentAction = /^\/api\/agents\/([a-z0-9][a-z0-9_-]{1,39})\/(rotate|revoke)$/.exec(path);
+  if (agentAction && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    const agentId = agentAction[1];
+    const action = agentAction[2];
+    const agent = await db.getAgent(env.DB, agentId);
+    if (!agent) return fail('agent_not_found', `agent ${agentId} not found`, 404);
+    if (agent.role === 'owner') return fail('cannot_modify_owner', 'owner cannot be rotated/revoked here', 400);
+    const now = db.nowIso();
+    if (action === 'rotate') {
+      const token = generateAgentToken();
+      await db.updateAgentTokenHash(env.DB, agentId, await sha256Hex(token));
+      await db.audit(env.DB, 'owner', 'agent.rotate', { id: agentId }, now);
+      return json({ ok: true, id: agentId, token, note: 'old token is now invalid' });
+    }
+    await db.revokeAgent(env.DB, agentId, now);
+    await db.audit(env.DB, 'owner', 'agent.revoke', { id: agentId }, now);
+    return json({ ok: true, id: agentId, revoked_at: now });
+  }
+
+  // --- control / status / audit (owner) ---
+  if (path === '/api/control' && method === 'GET') {
+    return json({ ok: true, paused: await db.isPaused(env.DB) });
+  }
+  if (path === '/api/control/pause' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return pauseRoute(request, env);
+  }
+  if (path === '/api/status' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return ownerStatusRoute(env);
+  }
+  if (path === '/api/audit' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    const limit = clampInt(parseNonNegInt(url.searchParams.get('limit'), 100), 1, 500, 100);
+    const rows = await env.DB.prepare('SELECT * FROM audit_log ORDER BY seq DESC LIMIT ?').bind(limit).all();
+    return json({
+      ok: true,
+      entries: rows.results.map((r) => {
+        const row = r as Record<string, unknown>;
+        let detail: unknown = {};
+        try {
+          detail = JSON.parse(String(row.detail ?? '{}'));
+        } catch {
+          detail = {};
+        }
+        return { seq: row.seq, at: row.at, actor: row.actor, action: row.action, detail };
+      }),
+    });
+  }
+
+  // --- messages ---
+  if (path === '/api/messages' && method === 'GET') return listMessagesRoute(env, url, auth);
+  if (path === '/api/messages' && method === 'POST') return createMessageRoute(request, env, auth);
+
+  const msgMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})(?:\/(ack|task|copied|promote))?$/.exec(path);
+  if (msgMatch) {
+    const messageId = msgMatch[1];
+    const action = msgMatch[2] ?? null;
+    if (!action && method === 'GET') {
+      const row = await db.getMessage(env.DB, messageId);
+      if (!row || row.deleted_at) return fail('message_not_found', 'message not found', 404);
+      return json({ ok: true, message: db.serializeMessage(row, await db.listAcks(env.DB, messageId)) });
+    }
+    if (action === 'ack' && method === 'POST') return ackRoute(request, env, auth, messageId);
+    if (action === 'task' && method === 'POST') return taskRoute(request, env, auth, messageId);
+    if (action === 'copied' && method === 'POST') return copiedRoute(request, env, auth, messageId);
+    if (action === 'promote' && method === 'POST') return promoteRoute(request, env, auth, messageId);
+    if (!action && method === 'DELETE') return deleteRoute(env, auth, messageId);
+  }
+
+  // --- cursors ---
+  if (path === '/api/cursors' && method === 'GET') {
+    if (auth.kind !== 'agent') return fail('agent_only', 'cursors are per agent token', 403);
+    return json({ ok: true, cursors: await db.getCursors(env.DB, auth.actor) });
+  }
+  if (path === '/api/cursors' && method === 'POST') return cursorRoute(request, env, auth);
+
+  // --- signal / heartbeat / events ---
+  if (path === '/api/signal' && method === 'GET') return signalRoute(env, auth);
+  if (path === '/api/heartbeat' && method === 'POST') return heartbeatRoute(request, env, auth);
+  if (path === '/api/events' && method === 'GET') return eventsRoute(env, url, auth);
+  if (path === '/api/events/seen' && method === 'POST') return eventsSeenRoute(request, env, auth);
+
+  // --- approvals (owner) ---
+  if (path === '/api/approvals' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return approvalsListRoute(env, url);
+  }
+  const approvalDecision = /^\/api\/approvals\/([A-Za-z0-9_:-]{8,80})\/decision$/.exec(path);
+  if (approvalDecision && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'approval decisions require owner auth (passkey/token)', 403);
+    return approvalDecisionRoute(request, env, approvalDecision[1]);
+  }
+
+  // --- artifacts ---
+  const artifactMatch = ARTIFACT_PATH_RE.exec(path);
+  if (artifactMatch && (method === 'PUT' || method === 'GET')) {
+    const [, channelId, name, versionStr, filename] = artifactMatch;
+    const version = Number.parseInt(versionStr, 10);
+    if (method === 'PUT') return artifactUploadRoute(request, env, auth, channelId, name, version, filename);
+    return artifactDownloadRoute(env, channelId, name, version, filename);
+  }
+
+  // --- search ---
+  if (path === '/api/search' && method === 'GET') return searchRoute(env, url);
+
+  return fail('not_found', 'route not found', 404);
+}
+
+// ---------------------------------------------------------------------------
+// owner session
+// ---------------------------------------------------------------------------
+
+async function ownerLogin(request: Request, env: Env, url: URL): Promise<Response> {
+  if (!env.OWNER_TOKEN) return fail('owner_token_not_configured', 'OWNER_TOKEN secret is not set', 503);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const token = typeof body.token === 'string' ? body.token : '';
+  if (!token || !(await timingSafeEqual(token, env.OWNER_TOKEN))) {
+    return fail('invalid_owner_token', 'invalid owner token', 401);
+  }
+  const session = await ownerSessionValue(env.OWNER_TOKEN);
+  const secure = url.protocol === 'https:';
+  return json({ ok: true }, 200, { 'set-cookie': buildOwnerCookie(session, secure) });
+}
+
+// ---------------------------------------------------------------------------
+// setup / agents / channels
+// ---------------------------------------------------------------------------
+
+async function createChannelRoute(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const id = typeof body.id === 'string' ? body.id : '';
+  if (!CHANNEL_ID_RE.test(id)) return fail('invalid_channel_id', 'id must match [a-z0-9][a-z0-9_-]{0,40}', 400);
+  const existing = await db.getChannel(env.DB, id);
+  if (existing) return fail('channel_exists', `channel ${id} already exists`, 409);
+  const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : id;
+  const topic = typeof body.topic === 'string' ? body.topic : '';
+  const now = db.nowIso();
+  await db.createChannel(env.DB, { id, name, topic, now });
+  await db.audit(env.DB, 'owner', 'channel.create', { id, name }, now);
+  return json({ ok: true, channel: { id, name, topic, created_at: now } }, 201);
+}
+
+async function setupRoute(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const rawNames = Array.isArray(body.agents) && body.agents.length > 0 ? body.agents : ['muse-mac', 'muse-oppo', 'muse-x'];
+  if (rawNames.length > 20) return fail('too_many_agents', 'max 20 agents per setup call', 400);
+
+  const now = db.nowIso();
+
+  const channelsOut: Array<{ id: string; created: boolean }> = [];
+  for (const [id, topic] of [
+    ['general', 'Main bus'],
+    ['decisions', 'Decisions written to muse-brain'],
+  ] as const) {
+    const existing = await db.getChannel(env.DB, id);
+    if (!existing) {
+      await db.createChannel(env.DB, { id, name: id, topic, now });
+      channelsOut.push({ id, created: true });
+    } else {
+      channelsOut.push({ id, created: false });
+    }
+  }
+
+  const agentsOut: Array<Record<string, unknown>> = [];
+  for (const rawName of rawNames) {
+    const name = String(rawName);
+    if (!AGENT_ID_RE.test(name) || name === 'owner') {
+      agentsOut.push({ name, error: 'invalid_name' });
+      continue;
+    }
+    const existing = await db.getAgent(env.DB, name);
+    if (existing) {
+      agentsOut.push({ id: existing.id, name: existing.name, created: false, revoked_at: existing.revoked_at });
+      continue;
+    }
+    const token = generateAgentToken();
+    await db.createAgent(env.DB, { id: name, name, role: 'muse', tokenHash: await sha256Hex(token), createdAt: now });
+    await db.audit(env.DB, 'owner', 'agent.create', { id: name, via: 'setup' }, now);
+    agentsOut.push({ id: name, name, created: true, token });
+  }
+
+  return json({
+    ok: true,
+    channels: channelsOut,
+    agents: agentsOut,
+    note: 'tokens are shown once; store them in Vault. Rotate with POST /api/agents/:id/rotate.',
+  });
+}
+
+async function agentsListRoute(env: Env): Promise<Response> {
+  const agents = await db.listAgents(env.DB);
+  const statuses = await db.listAgentStatuses(env.DB);
+  const statusMap = new Map(statuses.map((s) => [s.agent_id, s]));
+  return json({
+    ok: true,
+    agents: agents.map((a) => ({
+      id: a.id,
+      name: a.name,
+      role: a.role,
+      created_at: a.created_at,
+      revoked_at: a.revoked_at,
+      status: statusMap.get(a.id) ?? null,
+    })),
+  });
+}
+
+async function createAgentRoute(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  if (!AGENT_ID_RE.test(name) || name === 'owner') {
+    return fail('invalid_agent_name', 'name must match [a-z0-9][a-z0-9_-]{1,39} and not be owner', 400);
+  }
+  const existing = await db.getAgent(env.DB, name);
+  if (existing) return fail('agent_exists', `agent ${name} already exists`, 409);
+  const token = generateAgentToken();
+  const now = db.nowIso();
+  await db.createAgent(env.DB, { id: name, name, role: 'muse', tokenHash: await sha256Hex(token), createdAt: now });
+  await db.audit(env.DB, 'owner', 'agent.create', { id: name }, now);
+  return json({ ok: true, agent: { id: name, name, role: 'muse', created_at: now }, token }, 201);
+}
+
+// ---------------------------------------------------------------------------
+// control / status
+// ---------------------------------------------------------------------------
+
+async function pauseRoute(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  if (typeof body.paused !== 'boolean') return fail('invalid_paused', 'paused must be boolean', 400);
+  const paused = body.paused;
+  const now = db.nowIso();
+  await db.setSetting(env.DB, 'agents_paused', paused ? '1' : '0', now);
+  await db.audit(env.DB, 'owner', paused ? 'control.pause' : 'control.resume', {}, now);
+  const channels = await db.listChannels(env.DB);
+  for (const c of channels) await publish(env, c.id, { kind: 'control', paused });
+  return json({ ok: true, paused });
+}
+
+async function ownerStatusRoute(env: Env): Promise<Response> {
+  const nowMs = Date.now();
+  const paused = await db.isPaused(env.DB);
+  const agents = await db.listAgents(env.DB);
+  const statuses = await db.listAgentStatuses(env.DB);
+  const statusMap = new Map(statuses.map((s) => [s.agent_id, s]));
+
+  const agentViews = agents.map((a) => {
+    const st = statusMap.get(a.id) ?? null;
+    return {
+      id: a.id,
+      name: a.name,
+      role: a.role,
+      revoked_at: a.revoked_at,
+      status: st,
+      silent: computeSilentDeath(
+        st
+          ? {
+              last_success_at: st.last_success_at,
+              next_planned_at: st.next_planned_at,
+              max_lag_ms: st.max_lag_ms,
+              interval_ms: st.interval_ms,
+            }
+          : null,
+        nowMs,
+      ),
+    };
+  });
+
+  const pending = await env.DB.prepare(
+    `SELECT id, channel_id, sender_id, body, priority, created_at, thread_id
+     FROM messages WHERE type = 'approval_request' AND approval_status = 'pending' AND deleted_at IS NULL
+     ORDER BY seq DESC LIMIT 20`,
+  ).all();
+
+  return json({
+    ok: true,
+    paused,
+    now: new Date(nowMs).toISOString(),
+    agents: agentViews,
+    pending_approvals: pending.results,
+    counts: { pending_approvals: pending.results.length },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// messages
+// ---------------------------------------------------------------------------
+
+async function listMessagesRoute(env: Env, url: URL, auth: Auth): Promise<Response> {
+  const limit = clampInt(parseNonNegInt(url.searchParams.get('limit'), 50), 1, 200, 50);
+  const unread = url.searchParams.get('unread') === '1' || url.searchParams.get('unread') === 'true';
+  const thread = url.searchParams.get('thread');
+  const channel = url.searchParams.get('channel');
+  const type = url.searchParams.get('type');
+  const tail = url.searchParams.get('tail') === '1' || url.searchParams.get('tail') === 'true';
+  const afterSeq = parseNonNegInt(url.searchParams.get('after_seq'), 0);
+
+  if (unread) {
+    if (auth.kind !== 'agent') return fail('agent_only', 'unread=1 uses the agent cursor', 403);
+    let channelId: string | undefined;
+    if (channel) {
+      if (!CHANNEL_ID_RE.test(channel)) return fail('invalid_channel_id', 'bad channel id', 400);
+      channelId = channel;
+    }
+    const rows = await db.listUnreadMessages(env.DB, auth.actor, { channelId, limit });
+    return json({ ok: true, messages: await withAcks(env, rows) });
+  }
+
+  if (thread) {
+    if (!MESSAGE_ID_RE.test(thread)) return fail('invalid_thread_id', 'bad thread id', 400);
+    const rows = await db.listMessages(env.DB, { threadRoot: thread, limit: 200 });
+    return json({ ok: true, messages: await withAcks(env, rows), thread: thread });
+  }
+
+  if (!channel || !CHANNEL_ID_RE.test(channel)) {
+    return fail('channel_required', 'channel query parameter is required', 400);
+  }
+  if (type && !['notify', 'discuss', 'task', 'artifact', 'approval_request', 'decision'].includes(type)) {
+    return fail('invalid_type', 'bad type filter', 400);
+  }
+  const rows = await db.listMessages(env.DB, {
+    channelId: channel,
+    afterSeq,
+    limit,
+    type: type ?? undefined,
+    tail,
+  });
+  return json({ ok: true, messages: await withAcks(env, rows) });
+}
+
+async function createMessageRoute(request: Request, env: Env, auth: Auth): Promise<Response> {
+  const rawBody = await readJson(request);
+  if (rawBody === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const body: Record<string, unknown> = { ...rawBody };
+  if (!body.idempotency_key) {
+    const headerKey = request.headers.get('Idempotency-Key');
+    if (headerKey) body.idempotency_key = headerKey;
+  }
+
+  const validated = validateMessageInput(body);
+  if (!validated.ok) return fail('validation_failed', 'message validation failed', 400, { errors: validated.errors });
+  const input = validated.value;
+
+  // Idempotent replay returns the original message even if paused / loop-limited now.
+  const existing = await db.getMessageBySenderKey(env.DB, auth.actor, input.idempotency_key);
+  if (existing) {
+    return json({
+      ok: true,
+      message: db.serializeMessage(existing, await db.listAcks(env.DB, existing.id)),
+      deduplicated: true,
+    });
+  }
+
+  if (auth.kind === 'agent' && (await db.isPaused(env.DB))) {
+    return fail('agents_paused', 'owner stop switch is ON: agent sends are blocked', 423);
+  }
+
+  const channel = await db.getChannel(env.DB, input.channel_id);
+  if (!channel) return fail('channel_not_found', `channel ${input.channel_id} not found`, 404);
+
+  if (input.assignee_id) {
+    const assignee = await db.getAgent(env.DB, input.assignee_id);
+    if (!assignee) return fail('assignee_not_found', `assignee ${input.assignee_id} not found`, 400);
+  }
+
+  if (input.type === 'decision' && !canWriteDecision(auth, env)) {
+    return fail('decision_writer_only', `only ${decisionWriter(env)} (or owner) may write decision messages`, 403);
+  }
+
+  let threadRoot: string | null = null;
+  if (input.thread_id) {
+    const parent = await db.getMessage(env.DB, input.thread_id);
+    if (!parent || parent.deleted_at) return fail('thread_not_found', `thread ${input.thread_id} not found`, 400);
+    if (parent.channel_id !== input.channel_id) {
+      return fail('thread_channel_mismatch', 'thread parent belongs to a different channel', 400);
+    }
+    threadRoot = parent.thread_id ?? parent.id;
+  }
+
+  // loop guard: only agent chatter (discuss/notify/task). Escalations (approval_request/decision/artifact) stay open.
+  if (auth.kind === 'agent' && threadRoot && ['discuss', 'notify', 'task'].includes(input.type)) {
+    const turns = await db.countAgentTurnsSinceOwner(env.DB, threadRoot);
+    const cap = maxTurns(env);
+    if (turns >= cap) {
+      return fail(
+        'autonomous_loop_limit',
+        `thread reached ${cap} agent messages without owner; owner must reply or raise MAX_AUTONOMOUS_TURNS. Use approval_request/decision to escalate.`,
+        429,
+      );
+    }
+  }
+
+  const meta: Record<string, unknown> = { ...input.meta };
+  let approvalStatus: string | null = null;
+  if (input.type === 'approval_request') approvalStatus = 'pending';
+
+  if (input.type === 'artifact' && input.artifact_ref) {
+    const art = await db.findArtifact(env.DB, input.channel_id, input.artifact_ref.name, input.artifact_ref.version);
+    if (!art) {
+      return fail(
+        'artifact_not_uploaded',
+        'artifact version not found; upload via PUT /api/artifacts/<channel>/<name>/v<version>/<filename>',
+        400,
+      );
+    }
+    if (art.filename !== input.artifact_ref.filename) {
+      return fail('artifact_filename_mismatch', `stored filename is ${art.filename}`, 400);
+    }
+    Object.assign(meta, {
+      name: art.name,
+      version: art.version,
+      filename: art.filename,
+      r2_key: art.r2_key,
+      sha256: art.sha256,
+      size: art.size,
+    });
+  } else if (input.type === 'artifact') {
+    // pointer-only artifact: never trust client-supplied artifact metadata
+    for (const k of ['name', 'version', 'filename', 'r2_key', 'sha256', 'size']) delete meta[k];
+  }
+
+  const id = db.newId('msg');
+  const now = db.nowIso();
+  const bodyText = input.type === 'decision' ? input.body.trim() : input.body;
+  const result = await db.insertMessageIfNew(env.DB, {
+    id,
+    channel_id: input.channel_id,
+    sender_id: auth.actor,
+    type: input.type,
+    priority: input.priority,
+    thread_id: threadRoot,
+    body: bodyText,
+    assignee_id: input.assignee_id,
+    task_status: input.task_status,
+    approval_status: approvalStatus,
+    idempotency_key: input.idempotency_key,
+    meta: JSON.stringify(meta),
+    created_at: now,
+  });
+
+  if (!result.inserted) {
+    return json({
+      ok: true,
+      message: db.serializeMessage(result.row, await db.listAcks(env.DB, result.row.id)),
+      deduplicated: true,
+    });
+  }
+
+  await db.audit(
+    env.DB,
+    auth.actor,
+    'message.create',
+    { id: result.row.id, type: result.row.type, channel_id: result.row.channel_id, seq: result.row.seq },
+    now,
+  );
+  const message = db.serializeMessage(result.row, []);
+  await publish(env, result.row.channel_id, { kind: 'message', message });
+  return json({ ok: true, message, deduplicated: false }, 201);
+}
+
+async function ackRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'acks must come from an agent token', 403);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const validated = validateAckInput(body);
+  if (!validated.ok) return fail('validation_failed', 'invalid ack', 400, { errors: validated.errors });
+
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (msg.sender_id === auth.actor) return fail('cannot_ack_own_message', 'cannot ack your own message', 400);
+  if (msg.type === 'approval_request' && msg.assignee_id === 'owner') {
+    return fail('approval_owner_only', 'approval requests are answered by the owner', 403);
+  }
+  if (msg.type === 'task' && msg.assignee_id !== auth.actor) {
+    return fail('task_ack_assignee_only', 'only the assignee can ack a task', 403);
+  }
+  if (msg.type === 'notify' && msg.assignee_id && msg.assignee_id !== auth.actor) {
+    return fail('notify_ack_assignee_only', 'only the notified agent can ack a notify', 403);
+  }
+
+  const now = db.nowIso();
+  const prev = await db.getAck(env.DB, messageId, auth.actor);
+  const changed = !prev || prev.state !== validated.value.state || prev.note !== validated.value.note;
+  await db.upsertAck(env.DB, {
+    messageId,
+    agentId: auth.actor,
+    state: validated.value.state,
+    note: validated.value.note,
+    createdAt: prev?.created_at ?? now,
+    now,
+  });
+
+  // task を working ack したら todo -> doing に進める
+  if (msg.type === 'task' && validated.value.state === 'working' && (msg.task_status === 'todo' || msg.task_status === null)) {
+    await db.updateTaskStatus(env.DB, messageId, 'doing');
+  }
+
+  if (changed && msg.sender_id !== auth.actor) {
+    await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'ack', now);
+  }
+
+  await db.audit(env.DB, auth.actor, 'message.ack', { id: messageId, state: validated.value.state }, now);
+  const ackRow = await db.getAck(env.DB, messageId, auth.actor);
+  await publishMessageUpdate(env, messageId);
+  return json({
+    ok: true,
+    message_id: messageId,
+    ack: ackRow ? db.serializeAck(ackRow) : null,
+  });
+}
+
+async function taskRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const validated = validateTaskStatusInput(body);
+  if (!validated.ok) return fail('validation_failed', 'invalid task status', 400, { errors: validated.errors });
+
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (msg.type !== 'task') return fail('not_a_task', 'message is not a task', 400);
+  if (auth.kind === 'agent' && msg.assignee_id !== auth.actor) {
+    return fail('task_assignee_only', 'only the assignee (or owner) can update task status', 403);
+  }
+
+  const now = db.nowIso();
+  await db.updateTaskStatus(env.DB, messageId, validated.value);
+  if (msg.sender_id !== auth.actor) {
+    await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'task', now);
+  }
+  await db.audit(env.DB, auth.actor, 'message.task', { id: messageId, status: validated.value }, now);
+  await publishMessageUpdate(env, messageId);
+  const message = await loadSerializedMessage(env, messageId);
+  return json({ ok: true, message });
+}
+
+async function copiedRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  if (!canWriteDecision(auth, env)) {
+    return fail('decision_writer_only', `only ${decisionWriter(env)} (or owner) may mark copied`, 403);
+  }
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const ref = typeof body.ref === 'string' ? body.ref.trim() : '';
+  if (!ref || ref.length > 500) return fail('invalid_ref', 'ref must be 1..500 chars (e.g. muse-brain@<commit>:<path>#L12)', 400);
+
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (msg.type !== 'decision') return fail('only_decision_can_be_marked_copied', 'only decision messages carry the copied mark', 400);
+
+  const now = db.nowIso();
+  const meta = db.parseMeta(msg.meta);
+  meta.copied = { ref, at: now, by: auth.actor };
+  await db.updateMessageMeta(env.DB, messageId, meta);
+  await db.audit(env.DB, auth.actor, 'message.copied', { id: messageId, ref }, now);
+  await publishMessageUpdate(env, messageId);
+  return json({ ok: true, message: await loadSerializedMessage(env, messageId) });
+}
+
+async function promoteRoute(request: Request, env: Env, auth: Auth, sourceId: string): Promise<Response> {
+  if (!canWriteDecision(auth, env)) {
+    return fail('decision_writer_only', `only ${decisionWriter(env)} (or owner) may promote to decision`, 403);
+  }
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+
+  const source = await db.getMessage(env.DB, sourceId);
+  if (!source || source.deleted_at) return fail('message_not_found', 'source message not found', 404);
+  if (source.type === 'decision') return fail('already_decision', 'source is already a decision', 400);
+
+  const sourceMeta = db.parseMeta(source.meta);
+  let promoteKey = `promote:${source.id}`;
+  if (typeof sourceMeta.promoted_to === 'string') {
+    const existing = await db.getMessage(env.DB, sourceMeta.promoted_to);
+    if (existing && !existing.deleted_at) {
+      return json({
+        ok: true,
+        message: db.serializeMessage(existing, await db.listAcks(env.DB, existing.id)),
+        deduplicated: true,
+      });
+    }
+    if (existing && existing.deleted_at) {
+      // previous decision was tombstoned: allow a fresh promotion with a new key
+      promoteKey = `promote:${source.id}:${crypto.randomUUID()}`;
+    }
+  }
+
+  let text = typeof body.body === 'string' ? body.body.trim() : '';
+  if (!text) {
+    text = source.body.replace(/\s+/g, ' ').trim();
+  }
+  text = text.replace(/\s+/g, ' ').trim();
+  if (!text) return fail('decision_body_required', 'source has no body; pass body (one line)', 400);
+  if (Array.from(text).length > 280) text = Array.from(text).slice(0, 280).join('');
+
+  const validated = validateMessageInput({
+    channel_id: source.channel_id,
+    type: 'decision',
+    body: text,
+    priority: source.priority,
+    thread_id: source.id,
+    meta: { source_id: source.id },
+    idempotency_key: promoteKey,
+  });
+  if (!validated.ok) return fail('validation_failed', 'decision validation failed', 400, { errors: validated.errors });
+
+  const now = db.nowIso();
+  const decisionId = db.newId('msg');
+  const result = await db.insertMessageIfNew(env.DB, {
+    id: decisionId,
+    channel_id: source.channel_id,
+    sender_id: auth.actor,
+    type: 'decision',
+    priority: source.priority,
+    thread_id: source.thread_id ?? source.id,
+    body: text,
+    assignee_id: null,
+    task_status: null,
+    approval_status: null,
+    idempotency_key: promoteKey,
+    meta: JSON.stringify({ source_id: source.id }),
+    created_at: now,
+  });
+
+  if (result.inserted) {
+    sourceMeta.promoted_to = result.row.id;
+    await db.updateMessageMeta(env.DB, source.id, sourceMeta);
+    if (source.sender_id !== auth.actor) {
+      await db.addAgentEvent(env.DB, source.sender_id, source.id, 'promoted', now);
+    }
+    await db.audit(env.DB, auth.actor, 'message.promote', { source_id: source.id, decision_id: result.row.id }, now);
+    await publishMessageUpdate(env, source.id);
+    await publish(env, result.row.channel_id, { kind: 'message', message: db.serializeMessage(result.row, []) });
+  }
+
+  return json({
+    ok: true,
+    message: db.serializeMessage(result.row, await db.listAcks(env.DB, result.row.id)),
+    deduplicated: !result.inserted,
+  }, result.inserted ? 201 : 200);
+}
+
+async function deleteRoute(env: Env, auth: Auth, messageId: string): Promise<Response> {
+  if (auth.kind !== 'owner') return fail('owner_only', 'only owner can tombstone messages', 403);
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  const now = db.nowIso();
+  await db.tombstoneMessage(env.DB, messageId, now);
+  await db.audit(env.DB, 'owner', 'message.delete', { id: messageId, channel_id: msg.channel_id }, now);
+  await publish(env, msg.channel_id, { kind: 'delete', id: messageId, channel_id: msg.channel_id });
+  return json({ ok: true, id: messageId, deleted_at: now });
+}
+
+// ---------------------------------------------------------------------------
+// cursors / heartbeat / signal
+// ---------------------------------------------------------------------------
+
+async function cursorRoute(request: Request, env: Env, auth: Auth): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'cursors are per agent token', 403);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const channelId = typeof body.channel_id === 'string' ? body.channel_id : '';
+  if (!CHANNEL_ID_RE.test(channelId)) return fail('invalid_channel_id', 'bad channel_id', 400);
+  const channel = await db.getChannel(env.DB, channelId);
+  if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  const lastSeqRaw = body.last_seq;
+  if (typeof lastSeqRaw !== 'number' || !Number.isInteger(lastSeqRaw) || lastSeqRaw < 0) {
+    return fail('invalid_last_seq', 'last_seq must be a non-negative integer', 400);
+  }
+  const maxSeq = await db.latestSeqInChannel(env.DB, channelId);
+  const clamped = Math.min(lastSeqRaw, maxSeq);
+  const current = await db.getCursor(env.DB, auth.actor, channelId);
+  const next = advanceCursor(current?.last_seq ?? 0, clamped);
+  const now = db.nowIso();
+  const cursor = await db.advanceCursorRow(env.DB, { agentId: auth.actor, channelId, lastSeq: next, now });
+  return json({ ok: true, cursor });
+}
+
+async function heartbeatRoute(request: Request, env: Env, auth: Auth): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'heartbeat is for agent tokens', 403);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const intervalMs = clampInt(
+    typeof body.interval_ms === 'number' ? body.interval_ms : 15000,
+    1000,
+    600000,
+    15000,
+  );
+
+  let lastSuccessAt = now;
+  if (typeof body.last_success_at === 'string') {
+    const t = Date.parse(body.last_success_at);
+    if (Number.isFinite(t)) lastSuccessAt = new Date(Math.min(t, nowMs)).toISOString();
+  }
+  let nextPlannedAt = new Date(nowMs + intervalMs).toISOString();
+  if (typeof body.next_planned_at === 'string') {
+    const t = Date.parse(body.next_planned_at);
+    if (Number.isFinite(t)) nextPlannedAt = new Date(t).toISOString();
+  }
+
+  const prev = await db.getAgentStatus(env.DB, auth.actor);
+  let maxLagMs = 0;
+  if (prev) {
+    maxLagMs = prev.max_lag_ms;
+    if (prev.next_planned_at) {
+      const planned = Date.parse(prev.next_planned_at);
+      if (Number.isFinite(planned)) maxLagMs = updateMaxLagMs(prev.max_lag_ms, nowMs - planned);
+    }
+  }
+
+  await db.upsertAgentStatus(env.DB, {
+    agentId: auth.actor,
+    lastSuccessAt,
+    nextPlannedAt,
+    intervalMs,
+    maxLagMs,
+    now,
+  });
+
+  const paused = await db.isPaused(env.DB);
+  return json({
+    ok: true,
+    paused,
+    server_time: now,
+    next_planned_at: nextPlannedAt,
+    grace_ms: computeGraceMs(maxLagMs),
+    max_lag_ms: maxLagMs,
+    poll_seconds: Math.max(1, Math.round(intervalMs / 1000)),
+  });
+}
+
+async function signalRoute(env: Env, auth: Auth): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'signal is for agent tokens; owner uses /api/status', 403);
+  const snapshot = await db.getSignalSnapshot(env.DB, auth.actor);
+  const paused = await db.isPaused(env.DB);
+  const keyMaterial = {
+    paused,
+    channels: snapshot.channels.map((c) => [c.channel_id, c.unread, c.cursor]),
+    required_acks: snapshot.required_ack_ids,
+    items: snapshot.items.map((i) => [i.id, i.seq]),
+    events: [snapshot.updates, snapshot.update_items.map((e) => [e.seq, e.reason])],
+  };
+  const key = await sha256Hex(JSON.stringify(keyMaterial));
+  return json({
+    ok: true,
+    agent: auth.actor,
+    paused,
+    unread: snapshot.unread,
+    highest_priority: snapshot.highest_priority,
+    required_acks: snapshot.required_ack_ids.length,
+    required_ack_ids: snapshot.required_ack_ids,
+    pending_tasks: snapshot.pending_tasks,
+    updates: snapshot.updates,
+    update_items: snapshot.update_items,
+    channels: snapshot.channels,
+    items: snapshot.items,
+    key,
+    server_time: db.nowIso(),
+  });
+}
+
+// 送信したメッセージへの ack / task 状態 / promote を送信者へ知らせる軽量イベント。
+async function eventsRoute(env: Env, url: URL, auth: Auth): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'events are for agent tokens', 403);
+  const limit = clampInt(parseNonNegInt(url.searchParams.get('limit'), 50), 1, 100, 50);
+  const events = await db.getUnreadEvents(env.DB, auth.actor, limit);
+  const rows = await db.getMessagesByIds(env.DB, events.map((e) => e.message_id));
+  const messages = await withAcks(env, rows);
+  const byId = new Map(messages.map((m) => [m.id, m]));
+  return json({
+    ok: true,
+    events: events.map((e) => ({
+      seq: e.seq,
+      reason: e.reason,
+      message_id: e.message_id,
+      created_at: e.created_at,
+      message: byId.get(e.message_id) ?? null,
+    })),
+  });
+}
+
+async function eventsSeenRoute(request: Request, env: Env, auth: Auth): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'events are for agent tokens', 403);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const raw = body.last_seq;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+    return fail('invalid_last_seq', 'last_seq must be a non-negative integer', 400);
+  }
+  const maxSeq = await db.maxEventSeqForAgent(env.DB, auth.actor);
+  const clamped = Math.min(raw, maxSeq);
+  const current = await db.getEventCursor(env.DB, auth.actor);
+  const next = advanceCursor(current, clamped);
+  const lastSeq = await db.advanceEventCursor(env.DB, { agentId: auth.actor, lastSeq: next, now: db.nowIso() });
+  return json({ ok: true, cursor: { last_seq: lastSeq } });
+}
+
+// ---------------------------------------------------------------------------
+// approvals
+// ---------------------------------------------------------------------------
+
+async function approvalsListRoute(env: Env, url: URL): Promise<Response> {
+  const status = url.searchParams.get('status') || 'pending';
+  if (!['pending', 'approved', 'denied', 'all'].includes(status)) {
+    return fail('invalid_status', 'status must be pending|approved|denied|all', 400);
+  }
+  const rows = status === 'all'
+    ? await env.DB.prepare(
+        `SELECT * FROM messages WHERE type = 'approval_request' AND deleted_at IS NULL ORDER BY seq DESC LIMIT 100`,
+      ).all<MessageRow>()
+    : await env.DB.prepare(
+        `SELECT * FROM messages WHERE type = 'approval_request' AND approval_status = ? AND deleted_at IS NULL ORDER BY seq DESC LIMIT 100`,
+      ).bind(status).all<MessageRow>();
+  const messages = await withAcks(env, rows.results);
+  return json({ ok: true, messages });
+}
+
+async function approvalDecisionRoute(request: Request, env: Env, messageId: string): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const decision = body.decision;
+  if (decision !== 'approved' && decision !== 'denied') {
+    return fail('invalid_decision', 'decision must be approved|denied', 400);
+  }
+  const note = typeof body.note === 'string' ? body.note : '';
+  if (Array.from(note).length > 1000) return fail('note_too_long', 'note max 1000 chars', 400);
+
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'approval request not found', 404);
+  if (msg.type !== 'approval_request') return fail('not_approval_request', 'message is not an approval_request', 400);
+  if (msg.approval_status !== 'pending') {
+    return fail(
+      'already_decided',
+      `approval already ${msg.approval_status}`,
+      409,
+      { message: db.serializeMessage(msg, await db.listAcks(env.DB, messageId)) },
+    );
+  }
+
+  const now = db.nowIso();
+  await db.decideApproval(env.DB, { id: messageId, status: decision, by: 'owner', at: now, note });
+  await db.audit(env.DB, 'owner', 'approval.decision', { id: messageId, decision, note }, now);
+
+  let notification: ReturnType<typeof db.serializeMessage> | null = null;
+  if (msg.sender_id !== 'owner') {
+    const notif = await db.insertMessageIfNew(env.DB, {
+      id: db.newId('msg'),
+      channel_id: msg.channel_id,
+      sender_id: 'owner',
+      type: 'notify',
+      priority: 1,
+      thread_id: msg.thread_id ?? msg.id,
+      body: `approval ${decision}`,
+      assignee_id: msg.sender_id,
+      task_status: null,
+      approval_status: null,
+      idempotency_key: `approval:${messageId}`,
+      meta: JSON.stringify({ pointer: `message:${messageId}`, kind: 'approval_decision', origin: messageId }),
+      created_at: now,
+    });
+    notification = db.serializeMessage(notif.row, []);
+    if (notif.inserted) {
+      await publish(env, notif.row.channel_id, { kind: 'message', message: notification });
+    }
+  }
+
+  await publishMessageUpdate(env, messageId);
+  return json({
+    ok: true,
+    message: await loadSerializedMessage(env, messageId),
+    notification,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// artifacts
+// ---------------------------------------------------------------------------
+
+async function artifactUploadRoute(
+  request: Request,
+  env: Env,
+  auth: Auth,
+  channelId: string,
+  name: string,
+  version: number,
+  filename: string,
+): Promise<Response> {
+  const channel = await db.getChannel(env.DB, channelId);
+  if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  if (!env.ARTIFACTS) return fail('r2_not_configured', 'R2 binding ARTIFACTS is missing', 503);
+  if (!Number.isInteger(version) || version < 1 || version > 100000) {
+    return fail('invalid_artifact_version', 'version must be 1..100000', 400);
+  }
+
+  const declaredLength = Number(request.headers.get('content-length') ?? '0');
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_ARTIFACT_BYTES) {
+    return fail('artifact_too_large', `max ${MAX_ARTIFACT_BYTES} bytes`, 413);
+  }
+  const buf = await request.arrayBuffer();
+  if (buf.byteLength === 0) return fail('artifact_empty', 'empty body', 400);
+  if (buf.byteLength > MAX_ARTIFACT_BYTES) return fail('artifact_too_large', `max ${MAX_ARTIFACT_BYTES} bytes`, 413);
+
+  const sha = await sha256Hex(buf);
+  const existing = await db.findArtifact(env.DB, channelId, name, version);
+  if (existing) {
+    if (existing.sha256 !== sha || existing.filename !== filename) {
+      return fail('artifact_version_immutable', 'this version already exists with different content; bump version', 409, {
+        existing: db.serializeArtifact(existing),
+      });
+    }
+    return json({ ok: true, artifact: db.serializeArtifact(existing), deduplicated: true });
+  }
+
+  // content-addressed immutable key: different content for the same version lands on a different key and never overwrites.
+  const r2Key = `artifacts/${channelId}/${name}/v${version}/${sha.slice(0, 16)}/${filename}`;
+  const now = db.nowIso();
+  const contentType = request.headers.get('content-type') || 'application/octet-stream';
+  await env.ARTIFACTS.put(r2Key, buf, {
+    httpMetadata: { contentType },
+    customMetadata: { sha256: sha, uploaded_by: auth.actor },
+  });
+
+  const row: ArtifactRow = {
+    id: db.newId('art'),
+    channel_id: channelId,
+    name,
+    version,
+    filename,
+    r2_key: r2Key,
+    sha256: sha,
+    size: buf.byteLength,
+    uploaded_by: auth.actor,
+    created_at: now,
+  };
+  const inserted = await db.insertArtifactIfNew(env.DB, row);
+  if (!inserted) {
+    const raced = await db.findArtifact(env.DB, channelId, name, version);
+    if (raced && raced.sha256 === sha && raced.filename === filename) {
+      return json({ ok: true, artifact: db.serializeArtifact(raced), deduplicated: true });
+    }
+    // orphan cleanup: our object is not referenced by the winning row
+    try {
+      await env.ARTIFACTS.delete(r2Key);
+    } catch {
+      // ignore
+    }
+    if (raced) {
+      return fail('artifact_version_immutable', 'this version already exists with different content; bump version', 409, {
+        existing: db.serializeArtifact(raced),
+      });
+    }
+    return fail('artifact_conflict', 'artifact insert conflict', 409);
+  }
+
+  await db.audit(env.DB, auth.actor, 'artifact.upload', { r2_key: r2Key, sha256: sha, size: row.size }, now);
+  return json({ ok: true, artifact: db.serializeArtifact(row), deduplicated: false }, 201);
+}
+
+async function artifactDownloadRoute(
+  env: Env,
+  channelId: string,
+  name: string,
+  version: number,
+  filename: string,
+): Promise<Response> {
+  const row = await db.findArtifact(env.DB, channelId, name, version);
+  if (!row || row.filename !== filename) return fail('artifact_not_found', 'artifact not found', 404);
+  if (!env.ARTIFACTS) return fail('r2_not_configured', 'R2 binding ARTIFACTS is missing', 503);
+  const obj = await env.ARTIFACTS.get(row.r2_key);
+  if (!obj) return fail('artifact_missing_in_r2', 'metadata exists but R2 object is missing', 404);
+  const headers = new Headers();
+  obj.writeHttpMetadata(headers);
+  if (!headers.get('content-type')) headers.set('content-type', 'application/octet-stream');
+  headers.set('content-length', String(obj.size));
+  headers.set('x-content-sha256', row.sha256);
+  headers.set('x-content-type-options', 'nosniff');
+  headers.set('cache-control', 'private, max-age=3600');
+  headers.set('content-disposition', `attachment; filename="${row.filename}"`);
+  return new Response(obj.body, { headers });
+}
+
+// ---------------------------------------------------------------------------
+// search
+// ---------------------------------------------------------------------------
+
+async function searchRoute(env: Env, url: URL): Promise<Response> {
+  const q = url.searchParams.get('q') ?? '';
+  const fts = buildFtsQuery(q);
+  if (!fts) return fail('query_required', 'q is required (include at least one letter/number)', 400);
+  const channel = url.searchParams.get('channel');
+  if (channel && !CHANNEL_ID_RE.test(channel)) return fail('invalid_channel_id', 'bad channel id', 400);
+  const limit = clampInt(parseNonNegInt(url.searchParams.get('limit'), 30), 1, 100, 30);
+  const rows = await db.searchMessages(env.DB, fts, channel || null, limit);
+  const messages = await withAcks(env, rows);
+  return json({
+    ok: true,
+    query: q,
+    messages: messages.map((m, idx) => ({ ...m, snippet: rows[idx]?.snippet ?? '' })),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket
+// ---------------------------------------------------------------------------
+
+async function handleWebSocket(request: Request, env: Env, url: URL): Promise<Response> {
+  if ((request.headers.get('Upgrade') ?? '').toLowerCase() !== 'websocket') {
+    return fail('upgrade_required', 'WebSocket upgrade required', 426);
+  }
+  const auth = await authenticate(request, env);
+  if (!auth) return fail('unauthorized', 'auth required (cookie, bearer, or bearer subprotocol)', 401);
+  const channelId = url.searchParams.get('channel') ?? '';
+  if (!CHANNEL_ID_RE.test(channelId)) return fail('invalid_channel_id', 'channel query parameter required', 400);
+  const channel = await db.getChannel(env.DB, channelId);
+  if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+
+  const stub = env.CHANNEL.get(env.CHANNEL.idFromName(channelId));
+  return stub.fetch(new Request('https://channel.internal/ws', { headers: request.headers }));
+}

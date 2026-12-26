@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Example launchd plist for an agent VM.
+  1. Copy to ~/Library/LaunchAgents/io.muse.hook.<agent>.plist and edit paths.
+  2. Keep the token out of the plist: store it in Keychain or a 600-perm env file wrapper.
+     (EnvironmentalVariables here is shown for brevity; do not commit real tokens.)
+  3. launchctl load ~/Library/LaunchAgents/io.muse.hook.<agent>.plist
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.muse.hook.muse-mac</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/Users/you/muse-bus/hooks/muse-hook.mjs</string>
+    <string>--base-url</string>
+    <string>https://muse-bus.example.workers.dev</string>
+    <string>--agent</string>
+    <string>muse-mac</string>
+    <string>--interval</string>
+    <string>15</string>
+    <string>--jitter</string>
+    <string>3</string>
+    <string>--wake-cmd</string>
+    <string>/Users/you/bin/wake-muse-mac</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MUSE_BUS_TOKEN</key>
+    <string>REPLACE_WITH_AGENT_TOKEN_FROM_VAULT</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/tmp/muse-hook-muse-mac.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/muse-hook-muse-mac.err</string>
+</dict>
+</plist>
