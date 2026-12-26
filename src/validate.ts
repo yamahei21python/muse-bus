@@ -14,7 +14,7 @@ export const PRIORITY_MAX = 2;
 
 export const BODY_LIMITS: Record<MessageType, { min: number; max: number }> = {
   notify: { min: 0, max: 200 },
-  discuss: { min: 1, max: 4000 },
+  discuss: { min: 1, max: 20000 },
   task: { min: 0, max: 280 },
   artifact: { min: 0, max: 280 },
   approval_request: { min: 1, max: 2000 },

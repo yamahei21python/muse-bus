@@ -47,9 +47,9 @@ describe("composer P1 (multi-attachment discuss)", () => {
     expect(html).toContain("/^image\\//");
   });
 
-  it("sends one discuss with attachments[] and a 4000-char body", () => {
+  it("sends one discuss with attachments[] and a 20000-char body", () => {
     expect(html).toContain("attachments: refs");
-    expect(html).toContain("body.length > 4000");
+    expect(html).toContain("body.length > 20000");
     expect(html).not.toContain("添付付き送信の本文は280字まで");
   });
 

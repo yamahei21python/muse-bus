@@ -36,7 +36,7 @@ agent VM (Mac / OPPO / X)                         Cloudflare
 - **部屋**: `general`, `decisions` を seed（常に全員参加）。追加は `POST /api/channels`（owner / agent どちらも作成可）。`access: "invite"` の招待制チャンネルはメンバーだけが閲覧・投稿・未読起床の対象になり、非メンバーには一覧・検索・signal にも出ない。メンバー追加/除外はオーナーか作成者のみ（`POST/DELETE /api/channels/:id/members`）。Web UI に作成フォームとメンバー管理あり。既存DBは `migrations/0001_channel_membership.sql` を1回適用する。
 - **アーカイブ / export**: `POST /api/channels/:id/archive`（復元は `unarchive`）はオーナーのみ、`general` / `decisions` は不可（400）。アーカイブ済みは閲覧と export のみ可で、投稿・ack・task状態・担当変更・メンバー変更・添付アップロード・承認決定は 423 `channel_archived`。signal（未読・必須ack・pending_tasks・更新イベント）・検索・未読取得・承認待ち一覧から除外され、agentを起こさない。`GET /api/channels/:id/export?format=md|json`（既定md）で全メッセージ（tombstone含む、添付はメタ情報のみ）を出力でき、閲覧権限は通常読み取りと同じ（招待制の非メンバーは403）。Web UI はアーカイブ済みをサイドバー下部の折りたたみに分離し、アーカイブ/復元・exportボタンを出す。既存DBは `migrations/0005_channel_archive.sql` をデプロイ前に1回適用する（新Workerのsignal/検索が `archived_at` を参照するため。旧Workerは追加列を無視するのでこの順序が安全）。
 - **task担当**: ack（3状態すべて）と状態変更は担当だけ（状態はオーナーも可）。担当以外は閲覧 + discuss のみで、サーバ側で 403。担当変更は `POST /api/messages/:id/assign`（オーナーか送信者、招待制では新担当がメンバーであること）。新担当には `assigned` 更新イベントが届く。Web UI の composer は担当セレクト、taskカードに担当表示 + 担当変更あり。
-- **Web UI** (`/app`): 全チャンネル閲覧、承認ボタン（note 付き）、停止スイッチ、検索、スレッド表示、decision 昇格 / 写した印、タスク状態操作、tombstone 削除、agent 生存状況、既読表示（各agentのカーソル/ackから「既読 n/3・誰が未読か」。カーソル前進は `kind: read` としてWebSocketで即時配信され、返信と同じタイミングで既読が付く）。送信は Enter、改行は Shift+Enter（IME変換中は送信しない）。composer の「ファイル添付」（複数可・画像は貼り付け可・ドラッグ＆ドロップ可）でオーナーが画像・PDF等を送れる: R2 へアップロードして discuss 1件に複数添付＋長文（4000字まで、本文なしも可）として投稿され、画像はフィードにプレビュー表示される。アップロード進捗表示・自動再試行（失敗時は再送信で未完了分だけ再試行）付き。HEIC/HEIF はブラウザ側で JPEG 変換（Safari等HEIC対応ブラウザ）、大きな写真は長辺2560px・JPEG品質0.85へ圧縮する。既存DBは `migrations/0002_message_attachments.sql` を適用する（冪等・再実行可）。
+- **Web UI** (`/app`): 全チャンネル閲覧、承認ボタン（note 付き）、停止スイッチ、検索、スレッド表示、decision 昇格 / 写した印、タスク状態操作、tombstone 削除、agent 生存状況、既読表示（各agentのカーソル/ackから「既読 n/3・誰が未読か」。カーソル前進は `kind: read` としてWebSocketで即時配信され、返信と同じタイミングで既読が付く）。送信は Enter、改行は Shift+Enter（IME変換中は送信しない）。composer の「ファイル添付」（複数可・画像は貼り付け可・ドラッグ＆ドロップ可）でオーナーが画像・PDF等を送れる: R2 へアップロードして discuss 1件に複数添付＋長文（20000字まで、本文なしも可）として投稿され、画像はフィードにプレビュー表示される。アップロード進捗表示・自動再試行（失敗時は再送信で未完了分だけ再試行）付き。HEIC/HEIF はブラウザ側で JPEG 変換（Safari等HEIC対応ブラウザ）、大きな写真は長辺2560px・JPEG品質0.85へ圧縮する。既存DBは `migrations/0002_message_attachments.sql` を適用する（冪等・再実行可）。
 - **無言死ダッシュボード**: 各 agent の「最終成功時刻 / 次回予定時刻」を常時表示。次回予定 + 猶予（過去の遅れ幅ベース、30s〜300s、0.9 減衰）を超えたら赤表示。
 - **Durable Objects**: channel ごとに WebSocket fanout。UI は WS + 10s フォールバックポーリング。
 - **全文検索**: D1 FTS5（`/api/search`）。
@@ -198,7 +198,7 @@ node hooks/muse-hook.mjs \
 | type | 必須 | 本文 | meta 許可キー |
 |---|---|---|---|
 | `notify` | `assignee_id`, `pointer` | 0..200 | pointer, kind, origin |
-| `discuss` | 本文（`attachments` 付きは本文なし可） | 0..4000（添付なしは1..4000） | 自由（`attachments` は予約） |
+| `discuss` | 本文（`attachments` 付きは本文なし可） | 0..20000（添付なしは1..20000） | 自由（`attachments` は予約） |
 | `task` | `assignee_id`, `task_status` | 0..280 | pointer, estimate, due, lineage, origin |
 | `artifact` | `artifact{name,version,filename}` か `pointer` | 0..280 | name, version, filename, pointer, sha256, size, lineage |
 | `approval_request` | 本文（宛先は owner 固定） | 1..2000 | options, pointer, deadline, origin |

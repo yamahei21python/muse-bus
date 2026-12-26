@@ -1169,9 +1169,9 @@ export function renderAppHtml(): string {
     setComposerError('');
     if (pendingFiles.length) {
       // P1: one discuss message carries all attachments + long body
-      // (4000 chars, same as plain discuss). Never truncate silently.
+      // (20000 chars, same as plain discuss). Never truncate silently.
       if ($('cType').value !== 'discuss') { setComposerError('添付付き送信は discuss のみです（詳細設定の type を discuss にしてください）'); return; }
-      if (body.length > 4000) { setComposerError('添付付き送信の本文は4000字までです（現在' + body.length + '字）'); return; }
+      if (body.length > 20000) { setComposerError('添付付き送信の本文は20000字までです（現在' + body.length + '字）'); return; }
       setSending(true);
       try {
         var files = pendingFiles.slice();
@@ -1204,6 +1204,7 @@ export function renderAppHtml(): string {
       return;
     }
     var type = $('cType').value;
+    if (type === 'discuss' && body.length > 20000) { setComposerError('本文は20000字までです（現在' + body.length + '字）'); return; }
     var payload = {
       channel_id: state.current,
       type: type,

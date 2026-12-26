@@ -138,7 +138,8 @@ describe('validateMessageInput', () => {
       { name: 'upload-1', version: 1, filename: 'a.jpg' },
       { name: 'upload-2', version: 1, filename: 'b.pdf' },
     ];
-    const ok = validateMessageInput(base({ body: 'x'.repeat(4000), attachments: refs }));
+    const ok = validateMessageInput(base({ body: 'x'.repeat(20000), attachments: refs }));
+    expect(errorsOf(base({ body: 'x'.repeat(20001) }))).toContain('body_too_long');
     expect(ok.ok).toBe(true);
     if (ok.ok) expect(ok.value.attachments).toEqual(refs);
     // attachment-only send (file dropped with no text)
