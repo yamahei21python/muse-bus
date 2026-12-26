@@ -822,32 +822,27 @@ export interface SignalSnapshot {
 }
 
 export async function getSignalSnapshot(db: D1Database, agentId: string): Promise<SignalSnapshot> {
+  // D1 bills rows read, and agents poll this every ~15s: never join the whole
+  // messages table. Correlated subqueries on idx_messages_channel_seq read
+  // only rows past the agent's cursor (plus the latest row per channel).
+  // 2026-12-27: the previous full join exhausted the D1 free-tier daily
+  // row-read limit and every authenticated API returned 500 until UTC midnight.
   const channelRows = await db
     .prepare(
       `SELECT c.id AS channel_id,
-         COALESCE(SUM(CASE WHEN m.seq > COALESCE(cu.last_seq, 0) AND m.sender_id != ? AND m.deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS unread,
-         COALESCE(MAX(CASE WHEN m.sender_id != ? AND m.deleted_at IS NULL THEN m.seq END), 0) AS latest_seq,
-         COALESCE(MAX(cu.last_seq), 0) AS cursor
+         (SELECT COUNT(*) FROM messages m
+           WHERE m.channel_id = c.id AND m.seq > COALESCE(cu.last_seq, 0)
+             AND m.sender_id != ? AND m.deleted_at IS NULL) AS unread,
+         (SELECT COALESCE(MAX(m.seq), 0) FROM messages m
+           WHERE m.channel_id = c.id AND m.sender_id != ? AND m.deleted_at IS NULL) AS latest_seq,
+         COALESCE(cu.last_seq, 0) AS cursor
        FROM channels c
-       LEFT JOIN messages m ON m.channel_id = c.id
        LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = c.id
        WHERE ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}
-       GROUP BY c.id ORDER BY c.id ASC`,
+       ORDER BY c.id ASC`,
     )
     .bind(agentId, agentId, agentId, agentId)
     .all<{ channel_id: string; unread: number; latest_seq: number; cursor: number }>();
-
-  const totals = await db
-    .prepare(
-      `SELECT COUNT(*) AS unread, MAX(m.priority) AS highest_priority
-       FROM messages m
-       JOIN channels c ON c.id = m.channel_id
-       LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = m.channel_id
-       WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)
-         AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}`,
-    )
-    .bind(agentId, agentId, agentId)
-    .first<{ unread: number; highest_priority: number | null }>();
 
   const required = await db
     .prepare(
@@ -912,7 +907,9 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
     .bind(agentId, agentId)
     .all<{ seq: number; message_id: string; reason: string }>();
 
-  const highest = totals?.highest_priority;
+  // Totals derive from the per-channel rows and the priority-ordered items
+  // (first item carries the highest unread priority); no extra scan.
+  const firstPriority = items.results[0]?.priority;
   return {
     channels: channelRows.results.map((r) => ({
       channel_id: r.channel_id,
@@ -920,8 +917,9 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
       latest_seq: Number(r.latest_seq ?? 0),
       cursor: Number(r.cursor ?? 0),
     })),
-    unread: Number(totals?.unread ?? 0),
-    highest_priority: highest === null || highest === undefined ? null : Number(highest),
+    unread: channelRows.results.reduce((sum, r) => sum + Number(r.unread ?? 0), 0),
+    highest_priority:
+      firstPriority === null || firstPriority === undefined ? null : Number(firstPriority),
     required_ack_ids: required.results.map((r) => r.id),
     pending_tasks: Number(pending?.n ?? 0),
     items: items.results,

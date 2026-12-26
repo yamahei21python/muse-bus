@@ -188,6 +188,14 @@ export default {
       return await route(request, env);
     } catch (err) {
       console.error('unhandled error', err instanceof Error ? err.stack ?? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/exceeded D1.*row read limit/i.test(msg)) {
+        return fail(
+          'd1_row_read_limit',
+          'D1 free-tier daily row-read limit exceeded; resets at midnight UTC. Reduce polling or upgrade the Cloudflare plan.',
+          503,
+        );
+      }
       return fail('internal_error', 'internal server error', 500);
     }
   },
