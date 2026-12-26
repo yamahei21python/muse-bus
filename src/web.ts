@@ -16,7 +16,8 @@ export function renderAppHtml(): string {
   button.danger { border-color: #5a2a2a; color: #ffb0b0; }
   button.on { background: #29405e; border-color: var(--accent); }
   input, select, textarea { background: #0c0e12; color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 13px; }
-  textarea { resize: vertical; width: 100%; }
+  textarea { resize: vertical; width: 100%; max-height: 180px; overflow-y: auto; }
+  button:disabled { opacity: .55; cursor: wait; }
   a { color: var(--accent); }
   code { background: #0c0e12; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
   .muted { color: var(--muted); font-size: 12px; }
@@ -87,6 +88,25 @@ export function renderAppHtml(): string {
   .crow { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; align-items: center; }
   .crow2 { display: flex; gap: 8px; align-items: flex-end; }
   .crow2 button[type=submit] { padding: 8px 16px; background: #29405e; border-color: var(--accent); }
+  #attachBtn { padding: 8px 10px; white-space: nowrap; }
+  #attachList { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  #attachList:empty { margin-top: 0; }
+  .attachItem { border: 1px solid var(--line); border-radius: 8px; padding: 2px 8px; font-size: 12px; color: var(--muted); }
+  .attachItem { display: inline-flex; align-items: center; gap: 6px; }
+  .attachItem img { width: 44px; height: 44px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); }
+  .attachItem button { padding: 0 4px; margin-left: 4px; }
+  .attachItem .upState { color: var(--accent); white-space: nowrap; }
+  .attachItem .upState.failed { color: var(--bad); }
+  .attachItem progress { width: 90px; height: 10px; }
+  .mattach { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+  .mattach .mimg { margin-top: 0; max-width: min(320px, 100%); }
+  #cDetails { margin-bottom: 6px; }
+  #cDetails summary { cursor: pointer; color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+  #charCount { color: var(--muted); font-size: 11px; white-space: nowrap; }
+  #composerErr { color: var(--bad); font-size: 12px; min-height: 16px; margin-top: 4px; }
+  #dropOverlay { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center; background: rgba(20,30,48,.82); color: var(--fg); font-size: 20px; border: 3px dashed var(--accent); pointer-events: none; }
+  #dropOverlay.on { display: flex; }
+  .mimg { display: block; max-width: min(480px, 100%); max-height: 360px; margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; }
   @media (max-width: 760px) { .sidebar { width: 150px; min-width: 130px; } .feedHead input { width: 120px; } }
 </style>
 </head>
@@ -100,6 +120,7 @@ export function renderAppHtml(): string {
     <div id="loginErr" class="err"></div>
   </div>
 </div>
+<div id="dropOverlay">ここにドロップして添付</div>
 <div id="main" hidden>
   <header>
     <div class="brand">muse-bus <span id="pauseBadge" class="badge"></span></div>
@@ -113,6 +134,18 @@ export function renderAppHtml(): string {
     <aside class="sidebar">
       <h3>チャンネル</h3>
       <div id="channels"></div>
+      <div id="memberPanel"></div>
+      <h3>チャンネル作成</h3>
+      <form id="channelCreate">
+        <input id="ccId" placeholder="id (a-z0-9_-)" style="width:100%;margin-bottom:4px">
+        <input id="ccTopic" placeholder="topic (任意)" style="width:100%;margin-bottom:4px">
+        <select id="ccAccess" style="width:100%;margin-bottom:4px">
+          <option value="invite">招待制 (invite)</option>
+          <option value="open">全員参加 (open)</option>
+        </select>
+        <div id="ccMembers" class="muted"></div>
+        <button type="submit" style="margin-top:4px">作成</button>
+      </form>
       <h3>承認待ち <span id="pendingCount" class="badge">0</span></h3>
       <div id="pendingList"></div>
     </aside>
@@ -127,6 +160,7 @@ export function renderAppHtml(): string {
       <div id="searchResults" hidden></div>
       <div id="feed"></div>
       <form id="composer">
+        <details id="cDetails"><summary>詳細設定（type / priority / 担当 / pointer）</summary>
         <div class="crow">
           <select id="cType">
             <option value="discuss">discuss</option>
@@ -136,23 +170,28 @@ export function renderAppHtml(): string {
             <option value="approval_request">approval_request</option>
           </select>
           <select id="cPriority"><option value="0">P0</option><option value="1">P1</option><option value="2">P2</option></select>
-          <input id="cAssignee" list="agentList" placeholder="宛先 (task/notify 必須)">
-          <datalist id="agentList"></datalist>
+          <select id="cAssignee" title="担当 (task/notify 必須)"><option value="">担当を選択</option></select>
           <select id="cTaskStatus" hidden><option value="todo">todo</option><option value="doing">doing</option><option value="done">done</option></select>
           <input id="cPointer" placeholder="pointer (任意)">
           <span id="threadCtx" class="threadCtx"></span>
         </div>
+        </details>
         <div class="crow2">
-          <textarea id="cBody" rows="2" placeholder="本文 (Enter で送信、Shift+Enter で改行)"></textarea>
-          <button type="submit">送信</button>
+          <textarea id="cBody" rows="2" placeholder="本文 (Enter で送信、Shift+Enter で改行、画像は貼り付け可)"></textarea>
+          <button type="button" id="attachBtn" title="画像・PDFなどを添付 (25MBまで)">ファイル添付</button>
+          <input type="file" id="cFile" multiple hidden>
+          <span id="charCount">0字</span>
+          <button type="submit" id="sendBtn">送信</button>
         </div>
+        <div id="attachList"></div>
+        <div id="composerErr"></div>
       </form>
     </main>
   </div>
 </div>
 <script>
 (function(){
-  var state = { channels: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '' };
+  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false };
   function $(id){ return document.getElementById(id); }
   function esc(s){
     return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function(c){
@@ -190,6 +229,37 @@ export function renderAppHtml(): string {
   }
   function showLogin(){ $('main').hidden = true; $('login').hidden = false; }
   function showMain(){ $('login').hidden = true; $('main').hidden = false; }
+  function draftKey(ch){ return 'muse-bus-draft:' + ch; }
+  function saveDraft(){
+    if (!state.current) return;
+    try {
+      var v = $('cBody').value;
+      if (v) localStorage.setItem(draftKey(state.current), v);
+      else localStorage.removeItem(draftKey(state.current));
+    } catch (e) {}
+  }
+  function restoreDraft(){
+    var v = '';
+    try { v = localStorage.getItem(draftKey(state.current)) || ''; } catch (e) {}
+    $('cBody').value = v;
+    updateComposerMeta();
+  }
+  function clearDraft(){
+    try { localStorage.removeItem(draftKey(state.current)); } catch (e) {}
+  }
+  function updateComposerMeta(){
+    var el = $('cBody');
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 180) + 'px';
+    $('charCount').textContent = el.value.length + '字';
+  }
+  function setComposerError(msg){ $('composerErr').textContent = msg || ''; }
+  function setSending(on){
+    state.sending = on;
+    $('sendBtn').disabled = on;
+    $('sendBtn').textContent = on ? '送信中…' : '送信';
+    $('attachBtn').disabled = on;
+  }
 
   $('loginBtn').onclick = async function(){
     $('loginErr').textContent = '';
@@ -219,19 +289,89 @@ export function renderAppHtml(): string {
     setInterval(safetyPoll, 10000);
   }
 
+  function currentChannel(){
+    for (var i = 0; i < state.channels.length; i++) if (state.channels[i].id === state.current) return state.channels[i];
+    return null;
+  }
+  function agentOptions(selected, exclude){
+    return state.agents.filter(function(a){ return !(exclude || []).includes(a.id); }).map(function(a){
+      return '<option value="' + esc(a.id) + '"' + (a.id === selected ? ' selected' : '') + '>' + esc(a.name || a.id) + '</option>';
+    }).join('');
+  }
   function renderChannels(){
     var html = '';
     state.channels.forEach(function(c){
-      html += '<button class="chanBtn' + (c.id === state.current ? ' active' : '') + '" data-channel="' + esc(c.id) + '">' + esc(c.name || c.id) + '</button>';
+      var label = (c.name || c.id) + (c.access === 'invite' ? ' 🔒' : '');
+      html += '<button class="chanBtn' + (c.id === state.current ? ' active' : '') + '" data-channel="' + esc(c.id) + '">' + esc(label) + '</button>';
     });
     $('channels').innerHTML = html;
+    renderMemberPanel();
   }
+  function renderMemberPanel(){
+    var c = currentChannel();
+    var el = $('memberPanel');
+    if (!c || c.access !== 'invite') { el.innerHTML = ''; return; }
+    var members = c.members || [];
+    var html = '<h3>メンバー (招待制)</h3>';
+    if (!members.length) html += '<div class="muted">メンバーなし</div>';
+    members.forEach(function(m){
+      html += '<div class="muted" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:2px"><span>' + esc(m) + (c.created_by === m ? ' (作成者)' : '') + '</span>' +
+        '<button data-action="memberRemove" data-agent="' + esc(m) + '">除外</button></div>';
+    });
+    html += '<div style="display:flex;gap:4px;margin-top:4px"><select id="memberAddSel" style="flex:1">' + agentOptions('', members) + '</select>' +
+      '<button data-action="memberAdd">招待</button></div>';
+    el.innerHTML = html;
+  }
+  function renderChannelCreateMembers(){
+    var invite = $('ccAccess').value === 'invite';
+    $('ccMembers').innerHTML = invite
+      ? state.agents.map(function(a){
+          return '<label style="display:block"><input type="checkbox" class="ccMember" value="' + esc(a.id) + '"> ' + esc(a.name || a.id) + '</label>';
+        }).join('')
+      : '<span>全員参加のためメンバー指定なし</span>';
+  }
+  $('ccAccess').addEventListener('change', renderChannelCreateMembers);
+  $('channelCreate').addEventListener('submit', async function(ev){
+    ev.preventDefault();
+    var members = Array.prototype.map.call(document.querySelectorAll('.ccMember:checked'), function(x){ return x.value; });
+    try {
+      var res = await api('/api/channels', { method: 'POST', body: {
+        id: $('ccId').value.trim(), topic: $('ccTopic').value.trim(),
+        access: $('ccAccess').value, members: members
+      }});
+      $('ccId').value = ''; $('ccTopic').value = '';
+      await refreshChannels();
+      if (res.channel && res.channel.id) await selectChannel(res.channel.id);
+    } catch (e) { window.alert(e.message); }
+  });
+  async function refreshChannels(){
+    var ch = await api('/api/channels');
+    state.channels = ch.channels || [];
+    renderChannels();
+  }
+  $('memberPanel').addEventListener('click', async function(ev){
+    var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-action]') : null;
+    if (!btn || !state.current) return;
+    try {
+      if (btn.getAttribute('data-action') === 'memberAdd') {
+        var sel = $('memberAddSel');
+        if (!sel || !sel.value) return;
+        await api('/api/channels/' + encodeURIComponent(state.current) + '/members', { method: 'POST', body: { agent_id: sel.value } });
+      } else if (btn.getAttribute('data-action') === 'memberRemove') {
+        if (!window.confirm(btn.getAttribute('data-agent') + ' を除外する？')) return;
+        await api('/api/channels/' + encodeURIComponent(state.current) + '/members/' + encodeURIComponent(btn.getAttribute('data-agent')), { method: 'DELETE' });
+      } else return;
+      await refreshChannels();
+      await refreshStatus();
+    } catch (e) { window.alert(e.message); }
+  });
   $('channels').addEventListener('click', function(ev){
     var b = ev.target.closest ? ev.target.closest('button[data-channel]') : null;
     if (b) selectChannel(b.getAttribute('data-channel'));
   });
 
   async function selectChannel(id){
+    if (state.current && state.current !== id) saveDraft();
     state.current = id;
     state.threadRoot = null;
     state.messages = [];
@@ -242,6 +382,9 @@ export function renderAppHtml(): string {
     $('chTitle').textContent = '#' + id;
     await loadTail(id);
     connectWs();
+    restoreDraft();
+    setComposerError('');
+    $('cBody').focus();
   }
   async function loadTail(ch){
     state.messages = [];
@@ -346,8 +489,12 @@ export function renderAppHtml(): string {
   // cursor (last_read_seq from /api/status) reached the message seq, or it
   // acked the message. Sender is excluded.
   function renderReads(m){
+    var chan = null;
+    state.channels.forEach(function(c){ if (c.id === m.channel_id) chan = c; });
     var agents = ((state.status && state.status.agents) || []).filter(function(a){
-      return a.role === 'muse' && !a.revoked_at && a.id !== m.sender_id;
+      if (a.role !== 'muse' || a.revoked_at || a.id === m.sender_id) return false;
+      if (chan && chan.access === 'invite') return (chan.members || []).includes(a.id);
+      return true;
     });
     if (!agents.length) return '';
     var acked = {};
@@ -372,7 +519,8 @@ export function renderAppHtml(): string {
     h += '</div>';
     if (m.body) h += '<div class="mbody">' + esc(m.body) + '</div>';
     var details = [];
-    if (m.assignee_id) details.push('宛先: ' + esc(m.assignee_id));
+    if (m.type === 'task' && m.assignee_id) details.push('担当: <b>' + esc(m.assignee_id) + '</b> (担当だけworking/状態変更可)');
+    else if (m.assignee_id) details.push('宛先: ' + esc(m.assignee_id));
     if (m.type === 'task') details.push('状態: <b>' + esc(m.task_status || 'todo') + '</b>');
     if (m.pointer) details.push('pointer: <code>' + esc(m.pointer) + '</code>');
     if (m.meta && m.meta.kind) details.push('kind: ' + esc(m.meta.kind));
@@ -381,7 +529,23 @@ export function renderAppHtml(): string {
       if (isFinite(artVer)) {
         var href = '/api/artifacts/' + encodeURIComponent(m.channel_id) + '/' + encodeURIComponent(m.meta.name) + '/v' + encodeURIComponent(String(Math.trunc(artVer))) + '/' + encodeURIComponent(m.meta.filename);
         details.push('artifact: <a href="' + href + '" target="_blank">' + esc(m.meta.name) + ' v' + esc(artVer) + ' / ' + esc(m.meta.filename) + '</a> sha256:' + esc(String(m.meta.sha256 || '').slice(0, 12)) + ' (' + esc(m.meta.size || '?') + 'B)');
+        if (/\\.(png|jpe?g|gif|webp)$/i.test(String(m.meta.filename))) {
+          details.push('<a href="' + href + '" target="_blank"><img class="mimg" src="' + href + '" alt="' + esc(m.meta.filename) + '"></a>');
+        }
       }
+    }
+    var atts = Array.isArray(m.attachments) ? m.attachments : [];
+    if (atts.length) {
+      h += '<div class="mattach">' + atts.map(function(a){
+        var href = '/api/artifacts/' + encodeURIComponent(m.channel_id) + '/' + encodeURIComponent(a.name)
+          + '/v' + encodeURIComponent(String(Math.trunc(Number(a.version)))) + '/' + encodeURIComponent(a.filename);
+        var label = esc(a.filename) + ' (' + esc(a.size || '?') + 'B)';
+        if (/\\.(png|jpe?g|gif|webp)$/i.test(String(a.filename))) {
+          return '<a href="' + href + '" target="_blank"><img class="mimg" src="' + href + '" alt="' + esc(a.filename) + '"></a>';
+        }
+        return '<a href="' + href + '" target="_blank">' + label + '</a>';
+      }).join('') + '</div>';
+      details.push('添付 ' + atts.length + '件');
     }
     if (details.length) h += '<div class="mdetails">' + details.join(' · ') + '</div>';
     if (m.type === 'approval_request') {
@@ -410,6 +574,8 @@ export function renderAppHtml(): string {
       ['todo', 'doing', 'done'].forEach(function(s){
         h += '<button data-action="task" data-id="' + esc(m.id) + '" data-status="' + s + '"' + (m.task_status === s ? ' class="on"' : '') + '>' + s + '</button> ';
       });
+      h += '<select data-assign-for="' + esc(m.id) + '">' + agentOptions(m.assignee_id || '', []) + '</select> ';
+      h += '<button data-action="assign" data-id="' + esc(m.id) + '">担当変更</button> ';
     }
     if (m.type !== 'decision' && !(m.meta && m.meta.promoted_to)) h += '<button data-action="promote" data-id="' + esc(m.id) + '">decision昇格</button> ';
     if (m.type === 'decision' && !(m.meta && m.meta.copied)) h += '<button data-action="copied" data-id="' + esc(m.id) + '">写した印</button> ';
@@ -449,6 +615,11 @@ export function renderAppHtml(): string {
         await reloadCurrent();
       } else if (action === 'task') {
         await api('/api/messages/' + encodeURIComponent(id) + '/task', { method: 'POST', body: { status: btn.getAttribute('data-status') } });
+      } else if (action === 'assign') {
+        var assignSel = document.querySelector('select[data-assign-for="' + id + '"]');
+        if (!assignSel || !assignSel.value) return;
+        await api('/api/messages/' + encodeURIComponent(id) + '/assign', { method: 'POST', body: { assignee_id: assignSel.value } });
+        await reloadCurrent();
       } else if (action === 'promote') {
         var bodyText = window.prompt('decision 1行（空なら元本文を自動採用）', '');
         if (bodyText === null) return;
@@ -515,10 +686,13 @@ export function renderAppHtml(): string {
       renderPause();
       renderAgents(st);
       renderPending();
-      var dl = $('agentList');
-      dl.innerHTML = (st.agents || []).filter(function(a){ return a.role === 'muse' && !a.revoked_at; }).map(function(a){
-        return '<option value="' + esc(a.id) + '">';
-      }).join('');
+      state.agents = (st.agents || []).filter(function(a){ return a.role === 'muse' && !a.revoked_at; });
+      if (st.channels) { state.channels = st.channels; renderChannels(); }
+      var prevAssignee = $('cAssignee').value;
+      $('cAssignee').innerHTML = '<option value="">担当を選択</option>' + agentOptions(prevAssignee, []) + '<option value="owner">owner</option>';
+      if (prevAssignee) $('cAssignee').value = prevAssignee;
+      onTypeChange();
+      renderChannelCreateMembers();
     } catch (e) {}
   }
   function renderAgents(st){
@@ -592,12 +766,245 @@ export function renderAppHtml(): string {
   $('cType').addEventListener('change', onTypeChange);
   onTypeChange();
 
+  $('cBody').addEventListener('input', function(){ pendingSendKey = null; saveDraft(); updateComposerMeta(); setComposerError(''); });
+  document.addEventListener('keydown', function(ev){
+    if (ev.key === 'Escape' && ev.shiftKey) { ev.preventDefault(); $('cBody').focus(); }
+  });
+
+  // --- file attachments (owner upload) ---
+  // Files go to R2 via PUT /api/artifacts/... then ONE discuss message
+  // references them all (attachments[]), so agents receive body + files
+  // together through the normal inbox.
+  var pendingFiles = [];
+  // Reused across a failed send + retry so the server dedupes; cleared
+  // whenever body/files change so an edited resend is a new message.
+  var pendingSendKey = null;
+  var MAX_ATTACH_BYTES = 25 * 1024 * 1024;
+  var MAX_ATTACHMENTS = 10;
+  function sanitizeFilename(name){
+    var ext = '';
+    var dot = String(name || '').lastIndexOf('.');
+    if (dot > 0) ext = String(name).slice(dot).replace(/[^A-Za-z0-9.]/g, '');
+    var base = (dot > 0 ? String(name).slice(0, dot) : String(name || 'file'))
+      .replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-._]+/, '').slice(0, 80);
+    if (!base) base = 'file';
+    return (base + ext.toLowerCase()).slice(0, 120);
+  }
+  function renderPendingFiles(){
+    var h = '';
+    pendingFiles.forEach(function(f, i){
+      var thumb = '';
+      if (/^image\\//.test(f.type || '')) {
+        if (!f._thumbUrl) { try { f._thumbUrl = URL.createObjectURL(f); } catch (e) {} }
+        if (f._thumbUrl) thumb = '<img src="' + f._thumbUrl + '" alt="">';
+      }
+      var st = '';
+      if (f._state === 'uploading') {
+        var pct = Math.round((f._progress || 0) * 100);
+        st = '<progress value="' + pct + '" max="100"></progress><span class="upState">' + pct + '%</span>';
+      } else if (f._state === 'converting') st = '<span class="upState">変換中…</span>';
+      else if (f._state === 'done') st = '<span class="upState">アップ済</span>';
+      else if (f._state === 'failed') st = '<span class="upState failed">失敗（再送信で再試行）</span>';
+      h += '<span class="attachItem">' + thumb + esc(f.name) + ' (' + Math.max(1, Math.round(f.size / 1024)) + 'KB)' + st
+        + '<button type="button" data-unattach="' + i + '">x</button></span>';
+    });
+    $('attachList').innerHTML = h;
+    Array.prototype.forEach.call($('attachList').querySelectorAll('[data-unattach]'), function(btn){
+      btn.onclick = function(){ pendingSendKey = null; var rm = pendingFiles.splice(Number(btn.getAttribute('data-unattach')), 1)[0]; if (rm && rm._thumbUrl) URL.revokeObjectURL(rm._thumbUrl); renderPendingFiles(); };
+    });
+  }
+  function addFiles(list){
+    pendingSendKey = null;
+    Array.prototype.forEach.call(list || [], function(f){
+      if (pendingFiles.length >= MAX_ATTACHMENTS) { setComposerError('添付は1件に' + MAX_ATTACHMENTS + 'ファイルまでです'); return; }
+      // Images above 25MB may compress below the limit at send time.
+      var compressible = /^image\\//.test(f.type || '') || /\\.(heic|heif)$/i.test(f.name || '');
+      if (f.size > MAX_ATTACH_BYTES && !compressible) { setComposerError(f.name + ' は25MB上限を超えています'); return; }
+      if (f.size === 0) { setComposerError(f.name + ' は空ファイルです'); return; }
+      pendingFiles.push(f);
+    });
+    renderPendingFiles();
+  }
+  $('attachBtn').onclick = function(){ $('cFile').click(); };
+  $('cFile').addEventListener('change', function(){ addFiles($('cFile').files); $('cFile').value = ''; });
+  $('cBody').addEventListener('paste', function(ev){
+    var items = (ev.clipboardData && ev.clipboardData.files) || [];
+    if (items.length) { ev.preventDefault(); addFiles(items); }
+  });
+  var dragDepth = 0;
+  function hasFiles(ev){ return ev.dataTransfer && Array.prototype.indexOf.call(ev.dataTransfer.types || [], 'Files') >= 0; }
+  window.addEventListener('dragenter', function(ev){
+    if (!hasFiles(ev)) return;
+    ev.preventDefault(); dragDepth++; $('dropOverlay').classList.add('on');
+  });
+  window.addEventListener('dragover', function(ev){ if (hasFiles(ev)) ev.preventDefault(); });
+  window.addEventListener('dragleave', function(ev){
+    if (!hasFiles(ev)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) $('dropOverlay').classList.remove('on');
+  });
+  window.addEventListener('drop', function(ev){
+    if (!hasFiles(ev)) return;
+    ev.preventDefault(); dragDepth = 0; $('dropOverlay').classList.remove('on');
+    addFiles((ev.dataTransfer && ev.dataTransfer.files) || []);
+    $('cBody').focus();
+  });
+  // HEIC/HEIF -> JPEG and large photos -> resized JPEG, in-browser via
+  // canvas. Decoding HEIC needs a browser that can decode it (Safari can;
+  // Chrome generally cannot) — that failure is reported, never silent.
+  async function prepareFile(file){
+    if (file._prepared) return file._prepared;
+    var isHeic = /^image\\/hei[cf]$/.test(file.type || '') || /\\.(heic|heif)$/i.test(file.name || '');
+    var isPhoto = /^image\\/(jpeg|webp)$/.test(file.type || '');
+    if (!isHeic && !(isPhoto && file.size > 2 * 1024 * 1024)) {
+      file._prepared = { blob: file, filename: sanitizeFilename(file.name), type: file.type || 'application/octet-stream' };
+      return file._prepared;
+    }
+    file._state = 'converting'; renderPendingFiles();
+    var bitmap = null;
+    try {
+      if (window.createImageBitmap) bitmap = await createImageBitmap(file);
+    } catch (e) { bitmap = null; }
+    if (!bitmap) {
+      bitmap = await new Promise(function(resolve, reject){
+        var url = URL.createObjectURL(file);
+        var img = new Image();
+        img.onload = function(){ URL.revokeObjectURL(url); resolve(img); };
+        img.onerror = function(){ URL.revokeObjectURL(url); reject(new Error('decode failed')); };
+        img.src = url;
+      }).catch(function(){ return null; });
+    }
+    if (!bitmap) {
+      throw new Error(file.name + ' をこのブラウザで変換できませんでした（HEIC変換はSafari等HEIC対応ブラウザで可能です）');
+    }
+    var w = bitmap.width, h = bitmap.height;
+    var scale = Math.min(1, 2560 / Math.max(w, h));
+    var canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(h * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    if (bitmap.close) bitmap.close();
+    var blob = await new Promise(function(resolve){ canvas.toBlob(resolve, 'image/jpeg', 0.85); });
+    if (!blob) throw new Error(file.name + ' の変換に失敗しました');
+    if (!isHeic && blob.size >= file.size) {
+      file._prepared = { blob: file, filename: sanitizeFilename(file.name), type: file.type || 'application/octet-stream' };
+    } else {
+      file._prepared = {
+        blob: blob,
+        filename: sanitizeFilename(file.name.replace(/\\.[^.]*$/, '') + '.jpg'),
+        type: 'image/jpeg'
+      };
+    }
+    return file._prepared;
+  }
+
+  function putArtifactOnce(path, prepared, file){
+    return new Promise(function(resolve, reject){
+      var xhr = new XMLHttpRequest();
+      xhr.open('PUT', path);
+      xhr.setRequestHeader('content-type', prepared.type);
+      xhr.upload.onprogress = function(ev){
+        if (ev.lengthComputable) { file._progress = ev.loaded / ev.total; renderPendingFiles(); }
+      };
+      xhr.onload = function(){
+        var data = null;
+        try { data = JSON.parse(xhr.responseText); } catch (e) { data = null; }
+        if (xhr.status === 401) showLogin();
+        if (xhr.status >= 200 && xhr.status < 300 && !(data && data.ok === false)) resolve(data);
+        else {
+          var err = new Error((data && data.message) || ('アップロード失敗 HTTP ' + xhr.status));
+          err.status = xhr.status;
+          reject(err);
+        }
+      };
+      xhr.onerror = function(){ var err = new Error('アップロード通信エラー'); err.status = 0; reject(err); };
+      xhr.send(prepared.blob);
+    });
+  }
+
+  // Progress + automatic retry (network / 5xx / 429, 3 attempts). The
+  // artifact name is fixed per file+channel, so a retry after an ambiguous
+  // failure dedupes server-side instead of creating a second artifact.
+  async function uploadArtifact(file){
+    if (file._ref && file._refChannel === state.current) { file._state = 'done'; renderPendingFiles(); return file._ref; }
+    var prepared = await prepareFile(file);
+    if (prepared.blob.size > MAX_ATTACH_BYTES) {
+      throw new Error(file.name + ' は変換後も25MB上限を超えています');
+    }
+    if (!file._artifactName || file._refChannel !== state.current) {
+      var stamp = new Date().toISOString().replace(/[^0-9]/g, '').slice(0, 14);
+      file._artifactName = 'upload-' + stamp + '-' + Math.random().toString(16).slice(2, 8);
+      file._refChannel = state.current;
+    }
+    var path = '/api/artifacts/' + encodeURIComponent(state.current) + '/' + encodeURIComponent(file._artifactName)
+      + '/v1/' + encodeURIComponent(prepared.filename);
+    file._state = 'uploading'; file._progress = 0; renderPendingFiles();
+    var lastErr = null;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        await putArtifactOnce(path, prepared, file);
+        file._progress = 1; file._state = 'done';
+        file._ref = { name: file._artifactName, version: 1, filename: prepared.filename };
+        renderPendingFiles();
+        return file._ref;
+      } catch (e) {
+        lastErr = e;
+        var retryable = !e.status || e.status >= 500 || e.status === 429;
+        if (!retryable || attempt === 2) break;
+        file._progress = 0; renderPendingFiles();
+        await new Promise(function(r){ setTimeout(r, attempt === 0 ? 500 : 1500); });
+      }
+    }
+    file._state = 'failed'; renderPendingFiles();
+    throw lastErr;
+  }
+
   async function sendMessage(){
+    if (state.sending) return;
+    var body = $('cBody').value;
+    if (!body.trim() && !pendingFiles.length) { $('cBody').focus(); return; }
+    setComposerError('');
+    if (pendingFiles.length) {
+      // P1: one discuss message carries all attachments + long body
+      // (4000 chars, same as plain discuss). Never truncate silently.
+      if ($('cType').value !== 'discuss') { setComposerError('添付付き送信は discuss のみです（詳細設定の type を discuss にしてください）'); return; }
+      if (body.length > 4000) { setComposerError('添付付き送信の本文は4000字までです（現在' + body.length + '字）'); return; }
+      setSending(true);
+      try {
+        var files = pendingFiles.slice();
+        var refs = [];
+        for (var i = 0; i < files.length; i++) refs.push(await uploadArtifact(files[i]));
+        if (!pendingSendKey) pendingSendKey = uuid();
+        var apayload = {
+          channel_id: state.current,
+          type: 'discuss',
+          body: body,
+          priority: Number($('cPriority').value),
+          attachments: refs,
+          idempotency_key: pendingSendKey
+        };
+        var assignee0 = $('cAssignee').value.trim();
+        if (assignee0) apayload.assignee_id = assignee0;
+        if (state.threadRoot) apayload.thread_id = state.threadRoot;
+        var ares = await api('/api/messages', { method: 'POST', body: apayload });
+        if (ares.message && ares.message.channel_id === state.current) onLiveMessage(ares.message);
+        pendingFiles.forEach(function(f){ if (f._thumbUrl) URL.revokeObjectURL(f._thumbUrl); });
+        pendingFiles = []; pendingSendKey = null; renderPendingFiles();
+        $('cBody').value = ''; clearDraft(); updateComposerMeta();
+        await refreshStatus();
+      } catch (e) {
+        // Files stay attached; uploaded ones are cached, so pressing send
+        // again retries only what failed (same idempotency key).
+        setComposerError(e.message + '（もう一度送信で再試行できます）');
+      }
+      finally { setSending(false); $('cBody').focus(); }
+      return;
+    }
     var type = $('cType').value;
     var payload = {
       channel_id: state.current,
       type: type,
-      body: $('cBody').value,
+      body: body,
       priority: Number($('cPriority').value),
       idempotency_key: uuid()
     };
@@ -607,13 +1014,15 @@ export function renderAppHtml(): string {
     if (pointer) payload.pointer = pointer;
     if (type === 'task') payload.task_status = $('cTaskStatus').value;
     if (state.threadRoot) payload.thread_id = state.threadRoot;
+    setSending(true);
     try {
       var res = await api('/api/messages', { method: 'POST', body: payload });
-      $('cBody').value = '';
+      $('cBody').value = ''; clearDraft(); updateComposerMeta();
       $('cPointer').value = '';
       if (res.message && res.message.channel_id === state.current) onLiveMessage(res.message);
       await refreshStatus();
-    } catch (e) { window.alert(e.message); }
+    } catch (e) { setComposerError(e.message); }
+    finally { setSending(false); $('cBody').focus(); }
   }
   $('composer').addEventListener('submit', function(ev){ ev.preventDefault(); sendMessage(); });
   // Enter sends, Shift+Enter inserts a newline. Never send while an IME

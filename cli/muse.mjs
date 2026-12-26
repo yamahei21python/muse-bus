@@ -21,6 +21,11 @@
 //   pause on|off                                     (owner token)
 //   status                                           (owner token, JSON)
 //   channels
+//   channel-create <id> [--access invite|open] [--members a,b] [--topic "..."]
+//   members <channel>                        list invite members
+//   member-add <channel> <agent-id>          owner or channel creator
+//   member-remove <channel> <agent-id>       owner or channel creator
+//   assign <message-id> --assignee <agent-id>  owner or task sender
 
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
@@ -374,7 +379,58 @@ async function cmdStatus(cfg) {
 
 async function cmdChannels(cfg) {
   const res = await request(cfg, 'GET', '/api/channels');
-  for (const c of res.channels || []) console.log(`${c.id}\t${c.topic || ''}`);
+  for (const c of res.channels || []) {
+    const members = c.access === 'invite' ? `\t[${(c.members || []).join(',')}]` : '';
+    console.log(`${c.id}\t${c.access || 'open'}${members}\t${c.topic || ''}`);
+  }
+}
+
+async function cmdChannelCreate(cfg, positional, flags) {
+  const id = positional[0];
+  if (!id) throw new Error('channel-create: channel id required');
+  const body = { id, access: flags.access ? String(flags.access) : 'invite' };
+  if (flags.topic !== undefined) body.topic = String(flags.topic);
+  if (flags.members) body.members = String(flags.members).split(',').map((x) => x.trim()).filter(Boolean);
+  const res = await request(cfg, 'POST', '/api/channels', { body });
+  console.log(JSON.stringify(res.channel));
+}
+
+async function cmdMembers(cfg, positional) {
+  const channel = positional[0];
+  if (!channel) throw new Error('members: channel required');
+  const res = await request(cfg, 'GET', `/api/channels/${encodeURIComponent(channel)}/members`);
+  console.log(JSON.stringify(res));
+}
+
+async function cmdMemberAdd(cfg, positional) {
+  const [channel, agentId] = positional;
+  if (!channel || !agentId) throw new Error('member-add: channel and agent-id required');
+  const res = await request(cfg, 'POST', `/api/channels/${encodeURIComponent(channel)}/members`, {
+    body: { agent_id: agentId },
+  });
+  console.log(JSON.stringify(res));
+}
+
+async function cmdMemberRemove(cfg, positional) {
+  const [channel, agentId] = positional;
+  if (!channel || !agentId) throw new Error('member-remove: channel and agent-id required');
+  const res = await request(
+    cfg,
+    'DELETE',
+    `/api/channels/${encodeURIComponent(channel)}/members/${encodeURIComponent(agentId)}`,
+  );
+  console.log(JSON.stringify(res));
+}
+
+async function cmdAssign(cfg, positional, flags) {
+  const id = positional[0];
+  if (!id) throw new Error('assign: message-id required');
+  if (!flags.assignee) throw new Error('assign: --assignee <agent-id> required');
+  const res = await request(cfg, 'POST', `/api/messages/${encodeURIComponent(id)}/assign`, {
+    body: { assignee_id: String(flags.assignee) },
+  });
+  const m = res.message || {};
+  console.log(JSON.stringify({ ok: true, id: m.id, assignee_id: m.assignee_id }));
 }
 
 async function main() {
@@ -400,6 +456,11 @@ async function main() {
       case 'pause': await cmdPause(cfg, positional); break;
       case 'status': await cmdStatus(cfg); break;
       case 'channels': await cmdChannels(cfg); break;
+      case 'channel-create': await cmdChannelCreate(cfg, positional, flags); break;
+      case 'members': await cmdMembers(cfg, positional); break;
+      case 'member-add': await cmdMemberAdd(cfg, positional); break;
+      case 'member-remove': await cmdMemberRemove(cfg, positional); break;
+      case 'assign': await cmdAssign(cfg, positional, flags); break;
       default:
         console.error(`muse: unknown command ${command}`);
         usage();

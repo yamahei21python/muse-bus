@@ -16,10 +16,21 @@ export interface AgentRow {
   revoked_at: string | null;
 }
 
+export type ChannelAccess = 'open' | 'invite';
+
 export interface ChannelRow {
   id: string;
   name: string;
   topic: string;
+  access: ChannelAccess;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface ChannelMemberRow {
+  channel_id: string;
+  agent_id: string;
+  added_by: string;
   created_at: string;
 }
 
@@ -72,6 +83,14 @@ export interface ArtifactRow {
   sha256: string;
   size: number;
   uploaded_by: string;
+  created_at: string;
+}
+
+// P1: discuss message -> uploaded artifacts (many, ordered).
+export interface MessageAttachmentRow {
+  message_id: string;
+  artifact_id: string;
+  position: number;
   created_at: string;
 }
 

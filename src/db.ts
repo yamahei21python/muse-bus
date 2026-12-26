@@ -4,6 +4,7 @@ import type {
   AgentRow,
   AgentStatusRow,
   ArtifactRow,
+  ChannelMemberRow,
   ChannelRow,
   CursorRow,
   MessageRow,
@@ -38,6 +39,60 @@ export function serializeAck(a: AckRow) {
   };
 }
 
+export interface AttachmentSnapshot {
+  artifact_id: string;
+  name: string;
+  version: number;
+  filename: string;
+  sha256: string;
+  size: number;
+  path: string;
+}
+
+// Attachments are stored twice on purpose: rows in message_attachments
+// (relational truth, joinable) and a verified snapshot in meta.attachments
+// so serialization / live publish need no extra query and old clients that
+// only read body+meta keep working. The snapshot is server-written only.
+export function attachmentSnapshot(row: ArtifactRow): AttachmentSnapshot {
+  return {
+    artifact_id: row.id,
+    name: row.name,
+    version: row.version,
+    filename: row.filename,
+    sha256: row.sha256,
+    size: row.size,
+    path: `/api/artifacts/${row.channel_id}/${row.name}/v${row.version}/${row.filename}`,
+  };
+}
+
+function parseAttachments(meta: Record<string, unknown>): AttachmentSnapshot[] {
+  if (!Array.isArray(meta.attachments)) return [];
+  const out: AttachmentSnapshot[] = [];
+  for (const item of meta.attachments) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const a = item as Record<string, unknown>;
+    if (
+      typeof a.artifact_id !== 'string' ||
+      typeof a.name !== 'string' ||
+      typeof a.version !== 'number' ||
+      typeof a.filename !== 'string' ||
+      typeof a.path !== 'string'
+    ) {
+      continue;
+    }
+    out.push({
+      artifact_id: a.artifact_id,
+      name: a.name,
+      version: a.version,
+      filename: a.filename,
+      sha256: typeof a.sha256 === 'string' ? a.sha256 : '',
+      size: typeof a.size === 'number' ? a.size : 0,
+      path: a.path,
+    });
+  }
+  return out;
+}
+
 export function serializeMessage(row: MessageRow, acks: AckRow[] = []) {
   const meta = parseMeta(row.meta);
   return {
@@ -56,6 +111,8 @@ export function serializeMessage(row: MessageRow, acks: AckRow[] = []) {
     approval_decided_at: row.approval_decided_at,
     approval_note: row.approval_note,
     pointer: typeof meta.pointer === 'string' ? meta.pointer : null,
+    // [] for every pre-P1 message and for artifact-type messages.
+    attachments: parseAttachments(meta),
     meta,
     idempotency_key: row.idempotency_key,
     created_at: row.created_at,
@@ -121,13 +178,76 @@ export async function listChannels(db: D1Database): Promise<ChannelRow[]> {
 
 export async function createChannel(
   db: D1Database,
-  input: { id: string; name: string; topic: string; now: string },
+  input: { id: string; name: string; topic: string; now: string; access?: string; createdBy?: string | null },
 ): Promise<void> {
   await db
-    .prepare('INSERT INTO channels (id, name, topic, created_at) VALUES (?, ?, ?, ?)')
-    .bind(input.id, input.name, input.topic, input.now)
+    .prepare('INSERT INTO channels (id, name, topic, access, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(input.id, input.name, input.topic, input.access ?? 'open', input.createdBy ?? null, input.now)
     .run();
 }
+
+export function serializeChannel(row: ChannelRow, members: string[] = []) {
+  return {
+    id: row.id,
+    name: row.name,
+    topic: row.topic,
+    access: row.access ?? 'open',
+    created_by: row.created_by ?? null,
+    created_at: row.created_at,
+    members,
+  };
+}
+
+// --- channel membership (invite-only channels) ---
+
+export async function listChannelMembers(db: D1Database, channelId: string): Promise<ChannelMemberRow[]> {
+  const res = await db
+    .prepare('SELECT * FROM channel_members WHERE channel_id = ? ORDER BY agent_id ASC')
+    .bind(channelId)
+    .all<ChannelMemberRow>();
+  return res.results;
+}
+
+export async function listAllChannelMembers(db: D1Database): Promise<ChannelMemberRow[]> {
+  const res = await db
+    .prepare('SELECT * FROM channel_members ORDER BY channel_id ASC, agent_id ASC')
+    .all<ChannelMemberRow>();
+  return res.results;
+}
+
+export async function isChannelMember(db: D1Database, channelId: string, agentId: string): Promise<boolean> {
+  const row = await db
+    .prepare('SELECT 1 AS ok FROM channel_members WHERE channel_id = ? AND agent_id = ?')
+    .bind(channelId, agentId)
+    .first<{ ok: number }>();
+  return !!row;
+}
+
+export async function addChannelMember(
+  db: D1Database,
+  input: { channelId: string; agentId: string; addedBy: string; now: string },
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      'INSERT INTO channel_members (channel_id, agent_id, added_by, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(channel_id, agent_id) DO NOTHING',
+    )
+    .bind(input.channelId, input.agentId, input.addedBy, input.now)
+    .run();
+  return Number(res.meta?.changes ?? 0) > 0;
+}
+
+export async function removeChannelMember(db: D1Database, channelId: string, agentId: string): Promise<boolean> {
+  const res = await db
+    .prepare('DELETE FROM channel_members WHERE channel_id = ? AND agent_id = ?')
+    .bind(channelId, agentId)
+    .run();
+  return Number(res.meta?.changes ?? 0) > 0;
+}
+
+// SQL fragment: channel row `c` is visible to agent bind `?` when it is open
+// (general/decisions always count as open) or the agent is a member.
+export const CHANNEL_VISIBLE_SQL = `(c.id IN ('general', 'decisions') OR COALESCE(c.access, 'open') = 'open'
+  OR EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.agent_id = ?))`;
 
 // --- settings ---
 
@@ -280,13 +400,19 @@ export async function listUnreadMessages(
   const res = await db
     .prepare(
       `SELECT m.* FROM messages m
+       JOIN channels c ON c.id = m.channel_id
        LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = m.channel_id
-       WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0) ${extra}
+       WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)
+         AND ${CHANNEL_VISIBLE_SQL} ${extra}
        ORDER BY m.seq ASC LIMIT ?`,
     )
-    .bind(...binds)
+    .bind(binds[0], binds[1], agentId, ...binds.slice(2))
     .all<MessageRow>();
   return res.results;
+}
+
+export async function updateTaskAssignee(db: D1Database, id: string, assigneeId: string): Promise<void> {
+  await db.prepare('UPDATE messages SET assignee_id = ? WHERE id = ?').bind(assigneeId, id).run();
 }
 
 export async function updateTaskStatus(db: D1Database, id: string, status: TaskStatus): Promise<void> {
@@ -449,6 +575,39 @@ export async function findArtifact(
     .first<ArtifactRow>();
 }
 
+// Idempotent: replaying the same message creation inserts nothing twice.
+export async function insertMessageAttachments(
+  db: D1Database,
+  messageId: string,
+  artifactIds: string[],
+  now: string,
+): Promise<void> {
+  for (let i = 0; i < artifactIds.length; i++) {
+    await db
+      .prepare(
+        `INSERT INTO message_attachments (message_id, artifact_id, position, created_at)
+         VALUES (?, ?, ?, ?) ON CONFLICT(message_id, artifact_id) DO NOTHING`,
+      )
+      .bind(messageId, artifactIds[i], i, now)
+      .run();
+  }
+}
+
+export async function listMessageAttachments(
+  db: D1Database,
+  messageId: string,
+): Promise<AttachmentSnapshot[]> {
+  const res = await db
+    .prepare(
+      `SELECT a.* FROM message_attachments ma
+       JOIN artifacts a ON a.id = ma.artifact_id
+       WHERE ma.message_id = ? ORDER BY ma.position ASC`,
+    )
+    .bind(messageId)
+    .all<ArtifactRow>();
+  return res.results.map(attachmentSnapshot);
+}
+
 export async function insertArtifactIfNew(db: D1Database, row: ArtifactRow): Promise<boolean> {
   const res = await db
     .prepare(
@@ -524,11 +683,14 @@ export async function getUnreadEvents(
     .prepare(
       `SELECT e.seq, e.agent_id, e.message_id, e.reason, e.created_at
        FROM agent_events e
+       JOIN messages m ON m.id = e.message_id
+       JOIN channels c ON c.id = m.channel_id
        LEFT JOIN event_cursors ec ON ec.agent_id = e.agent_id
        WHERE e.agent_id = ? AND e.seq > COALESCE(ec.last_seq, 0)
+         AND ${CHANNEL_VISIBLE_SQL}
        ORDER BY e.seq ASC LIMIT ?`,
     )
-    .bind(agentId, capped)
+    .bind(agentId, agentId, capped)
     .all<AgentEventRow>();
   return res.results;
 }
@@ -592,69 +754,85 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
        FROM channels c
        LEFT JOIN messages m ON m.channel_id = c.id
        LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = c.id
+       WHERE ${CHANNEL_VISIBLE_SQL}
        GROUP BY c.id ORDER BY c.id ASC`,
     )
-    .bind(agentId, agentId, agentId)
+    .bind(agentId, agentId, agentId, agentId)
     .all<{ channel_id: string; unread: number; latest_seq: number; cursor: number }>();
 
   const totals = await db
     .prepare(
       `SELECT COUNT(*) AS unread, MAX(m.priority) AS highest_priority
        FROM messages m
+       JOIN channels c ON c.id = m.channel_id
        LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = m.channel_id
-       WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)`,
+       WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)
+         AND ${CHANNEL_VISIBLE_SQL}`,
     )
-    .bind(agentId, agentId)
+    .bind(agentId, agentId, agentId)
     .first<{ unread: number; highest_priority: number | null }>();
 
   const required = await db
     .prepare(
       `SELECT m.id FROM messages m
+       JOIN channels c ON c.id = m.channel_id
        LEFT JOIN acks a ON a.message_id = m.id AND a.agent_id = ?
        WHERE m.assignee_id = ? AND m.deleted_at IS NULL AND m.sender_id != ?
          AND m.type IN ('task', 'notify', 'approval_request')
          AND a.message_id IS NULL
+         AND ${CHANNEL_VISIBLE_SQL}
        ORDER BY m.seq ASC LIMIT 100`,
     )
-    .bind(agentId, agentId, agentId)
+    .bind(agentId, agentId, agentId, agentId)
     .all<{ id: string }>();
 
   const pending = await db
     .prepare(
-      `SELECT COUNT(*) AS n FROM messages
-       WHERE assignee_id = ? AND type = 'task' AND deleted_at IS NULL AND COALESCE(task_status, 'todo') != 'done'`,
+      `SELECT COUNT(*) AS n FROM messages m
+       JOIN channels c ON c.id = m.channel_id
+       WHERE m.assignee_id = ? AND m.type = 'task' AND m.deleted_at IS NULL
+         AND COALESCE(m.task_status, 'todo') != 'done'
+         AND ${CHANNEL_VISIBLE_SQL}`,
     )
-    .bind(agentId)
+    .bind(agentId, agentId)
     .first<{ n: number }>();
 
   const items = await db
     .prepare(
       `SELECT m.id, m.seq, m.channel_id, m.type, m.priority, m.sender_id, m.thread_id, m.assignee_id, m.created_at
        FROM messages m
+       JOIN channels c ON c.id = m.channel_id
        LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = m.channel_id
        WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)
+         AND ${CHANNEL_VISIBLE_SQL}
        ORDER BY m.priority DESC, m.seq ASC LIMIT 20`,
     )
-    .bind(agentId, agentId)
+    .bind(agentId, agentId, agentId)
     .all<Record<string, unknown>>();
 
   const updateTotal = await db
     .prepare(
       `SELECT COUNT(*) AS n FROM agent_events e
+       JOIN messages m ON m.id = e.message_id
+       JOIN channels c ON c.id = m.channel_id
        LEFT JOIN event_cursors ec ON ec.agent_id = e.agent_id
-       WHERE e.agent_id = ? AND e.seq > COALESCE(ec.last_seq, 0)`,
+       WHERE e.agent_id = ? AND e.seq > COALESCE(ec.last_seq, 0)
+         AND ${CHANNEL_VISIBLE_SQL}`,
     )
-    .bind(agentId)
+    .bind(agentId, agentId)
     .first<{ n: number }>();
 
   const updateItems = await db
     .prepare(
       `SELECT e.seq, e.message_id, e.reason FROM agent_events e
+       JOIN messages m ON m.id = e.message_id
+       JOIN channels c ON c.id = m.channel_id
        LEFT JOIN event_cursors ec ON ec.agent_id = e.agent_id
        WHERE e.agent_id = ? AND e.seq > COALESCE(ec.last_seq, 0)
+         AND ${CHANNEL_VISIBLE_SQL}
        ORDER BY e.seq ASC LIMIT 20`,
     )
-    .bind(agentId)
+    .bind(agentId, agentId)
     .all<{ seq: number; message_id: string; reason: string }>();
 
   const highest = totals?.highest_priority;
@@ -686,27 +864,30 @@ export async function searchMessages(
   ftsQuery: string,
   channelId: string | null,
   limit: number,
+  visibleToAgentId: string | null = null,
 ): Promise<Array<MessageRow & { snippet: string }>> {
   const capped = Math.max(1, Math.min(100, limit));
-  const rows = channelId
-    ? await db
-        .prepare(
-          `SELECT m.*, snippet(messages_fts, 1, '<<', '>>', '...', 12) AS snippet
-           FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid
-           WHERE messages_fts MATCH ? AND m.deleted_at IS NULL AND m.channel_id = ?
-           ORDER BY bm25(messages_fts) ASC LIMIT ?`,
-        )
-        .bind(ftsQuery, channelId, capped)
-        .all<MessageRow & { snippet: string }>()
-    : await db
-        .prepare(
-          `SELECT m.*, snippet(messages_fts, 1, '<<', '>>', '...', 12) AS snippet
-           FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid
-           WHERE messages_fts MATCH ? AND m.deleted_at IS NULL
-           ORDER BY bm25(messages_fts) ASC LIMIT ?`,
-        )
-        .bind(ftsQuery, capped)
-        .all<MessageRow & { snippet: string }>();
+  const where: string[] = ['messages_fts MATCH ?', 'm.deleted_at IS NULL'];
+  const binds: unknown[] = [ftsQuery];
+  if (channelId) {
+    where.push('m.channel_id = ?');
+    binds.push(channelId);
+  }
+  if (visibleToAgentId) {
+    where.push(CHANNEL_VISIBLE_SQL);
+    binds.push(visibleToAgentId);
+  }
+  binds.push(capped);
+  const rows = await db
+    .prepare(
+      `SELECT m.*, snippet(messages_fts, 1, '<<', '>>', '...', 12) AS snippet
+       FROM messages_fts JOIN messages m ON m.seq = messages_fts.rowid
+       JOIN channels c ON c.id = m.channel_id
+       WHERE ${where.join(' AND ')}
+       ORDER BY bm25(messages_fts) ASC LIMIT ?`,
+    )
+    .bind(...binds)
+    .all<MessageRow & { snippet: string }>();
   return rows.results;
 }
 

@@ -31,7 +31,11 @@ const META_ALLOWLIST: Record<MessageType, string[] | null> = {
   discuss: null,
 };
 
-const RESERVED_META_KEYS = ['copied', 'promoted_to', 'deleted'];
+// 'attachments' is server-written from verified artifact rows (P1); clients
+// pass refs in the top-level `attachments` field, never inside meta.
+const RESERVED_META_KEYS = ['copied', 'promoted_to', 'deleted', 'attachments'];
+
+export const MAX_ATTACHMENTS_PER_MESSAGE = 10;
 
 const CHANNEL_ID_RE = /^[a-z0-9][a-z0-9_-]{0,40}$/;
 const AGENT_ID_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
@@ -58,6 +62,8 @@ export interface NormalizedMessageInput {
   assignee_id: string | null;
   task_status: TaskStatus | null;
   artifact_ref: ArtifactRef | null;
+  // P1: discuss-only multi-attachment refs (already-uploaded artifacts).
+  attachments: ArtifactRef[];
   pointer: string | null;
   idempotency_key: string;
   meta: Record<string, unknown>;
@@ -69,6 +75,25 @@ function codePointLen(s: string): number {
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function parseArtifactRef(raw: unknown, errors: string[]): ArtifactRef | null {
+  if (!isPlainObject(raw)) {
+    errors.push('invalid_artifact_ref');
+    return null;
+  }
+  const name = typeof raw.name === 'string' ? raw.name : '';
+  const filename = typeof raw.filename === 'string' ? raw.filename : '';
+  const version = typeof raw.version === 'number' ? raw.version : NaN;
+  const artErrors: string[] = [];
+  if (!ARTIFACT_NAME_RE.test(name)) artErrors.push('invalid_artifact_name');
+  if (!ARTIFACT_FILE_RE.test(filename)) artErrors.push('invalid_artifact_filename');
+  if (!Number.isInteger(version) || version < 1 || version > 100000) artErrors.push('invalid_artifact_version');
+  if (artErrors.length > 0) {
+    errors.push(...artErrors);
+    return null;
+  }
+  return { name, version, filename };
 }
 
 export function validateMessageInput(raw: unknown): ValidationResult<NormalizedMessageInput> {
@@ -87,13 +112,38 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
 
   if (!type) return { ok: false, errors };
 
+  // P1 attachments: discuss only, refs to already-uploaded artifacts.
+  // Parsed before the body check so an attachment-only discuss (empty body,
+  // like dropping a file into PC Muse) is valid. Existing types are
+  // untouched: artifact keeps its single ref / pointer contract.
+  const attachments: ArtifactRef[] = [];
+  if (raw.attachments !== undefined && raw.attachments !== null) {
+    if (type !== 'discuss') errors.push('attachments_only_for_discuss');
+    else if (!Array.isArray(raw.attachments)) errors.push('invalid_attachments');
+    else {
+      if (raw.attachments.length > MAX_ATTACHMENTS_PER_MESSAGE) errors.push('too_many_attachments');
+      const seen = new Set<string>();
+      for (const item of raw.attachments.slice(0, MAX_ATTACHMENTS_PER_MESSAGE)) {
+        const ref = parseArtifactRef(item, errors);
+        if (!ref) continue;
+        const key = `${ref.name}@${ref.version}`;
+        if (seen.has(key)) errors.push('duplicate_attachment');
+        else {
+          seen.add(key);
+          attachments.push(ref);
+        }
+      }
+    }
+  }
+
   let body = '';
   if (raw.body !== undefined && raw.body !== null) {
     if (typeof raw.body !== 'string') errors.push('invalid_body');
     else body = raw.body;
   }
   const limits = BODY_LIMITS[type];
-  if (codePointLen(body.trim()) < limits.min) errors.push('body_too_short');
+  const bodyMin = type === 'discuss' && attachments.length > 0 ? 0 : limits.min;
+  if (codePointLen(body.trim()) < bodyMin) errors.push('body_too_short');
   if (codePointLen(body) > limits.max) errors.push('body_too_long');
   if (type === 'decision' && /[\r\n]/.test(body)) errors.push('decision_must_be_single_line');
 
@@ -146,20 +196,7 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
   let artifact_ref: ArtifactRef | null = null;
   if (type === 'artifact') {
     if (raw.artifact !== undefined && raw.artifact !== null) {
-      if (!isPlainObject(raw.artifact)) {
-        errors.push('invalid_artifact_ref');
-      } else {
-        const name = typeof raw.artifact.name === 'string' ? raw.artifact.name : '';
-        const filename = typeof raw.artifact.filename === 'string' ? raw.artifact.filename : '';
-        const versionRaw = raw.artifact.version;
-        const version = typeof versionRaw === 'number' ? versionRaw : NaN;
-        const artErrors: string[] = [];
-        if (!ARTIFACT_NAME_RE.test(name)) artErrors.push('invalid_artifact_name');
-        if (!ARTIFACT_FILE_RE.test(filename)) artErrors.push('invalid_artifact_filename');
-        if (!Number.isInteger(version) || version < 1 || version > 100000) artErrors.push('invalid_artifact_version');
-        if (artErrors.length > 0) errors.push(...artErrors);
-        else artifact_ref = { name, version, filename };
-      }
+      artifact_ref = parseArtifactRef(raw.artifact, errors);
     }
   } else if (raw.artifact !== undefined && raw.artifact !== null) {
     errors.push('artifact_only_for_artifact');
@@ -206,6 +243,7 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
       assignee_id,
       task_status,
       artifact_ref,
+      attachments,
       pointer,
       idempotency_key,
       meta,
@@ -311,4 +349,117 @@ export function buildFtsQuery(raw: string): string | null {
     .slice(0, 10);
   if (terms.length === 0) return null;
   return terms.map((t) => `"${t}"*`).join(' AND ');
+}
+
+// --- channel membership / task assignee (pure rules, enforced server-side) ---
+
+export const CHANNEL_ACCESSES = ['open', 'invite'] as const;
+export type ChannelAccess = (typeof CHANNEL_ACCESSES)[number];
+
+// Channels that always include every agent, whatever the stored access says.
+export const OPEN_CHANNEL_IDS = ['general', 'decisions'] as const;
+
+export function effectiveChannelAccess(channelId: string, access: string | null | undefined): ChannelAccess {
+  if ((OPEN_CHANNEL_IDS as readonly string[]).includes(channelId)) return 'open';
+  return access === 'invite' ? 'invite' : 'open';
+}
+
+export interface ChannelAccessInput {
+  channelId: string;
+  access: string | null | undefined;
+  isOwner: boolean;
+  isMember: boolean;
+}
+
+// Owner sees everything. Open channels include every agent. Invite channels
+// include members only: non-members cannot read, post, or wake on unread.
+export function canAccessChannel(input: ChannelAccessInput): boolean {
+  if (input.isOwner) return true;
+  if (effectiveChannelAccess(input.channelId, input.access) === 'open') return true;
+  return input.isMember;
+}
+
+export interface MemberManageInput {
+  channelId: string;
+  access: string | null | undefined;
+  isOwner: boolean;
+  actor: string;
+  createdBy: string | null | undefined;
+}
+
+// Only the owner or the channel creator adds/removes members, and only on
+// invite channels (open channels have no membership to manage).
+export function canManageMembers(input: MemberManageInput): boolean {
+  if (effectiveChannelAccess(input.channelId, input.access) !== 'invite') return false;
+  return input.isOwner || (!!input.createdBy && input.actor === input.createdBy);
+}
+
+export function validateChannelCreateInput(raw: unknown): ValidationResult<{
+  id: string;
+  name: string;
+  topic: string;
+  access: ChannelAccess;
+  members: string[];
+}> {
+  if (!isPlainObject(raw)) return { ok: false, errors: ['body_must_be_object'] };
+  const errors: string[] = [];
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  if (!CHANNEL_ID_RE.test(id)) errors.push('invalid_channel_id');
+  // Default stays 'open' for backward compatibility with existing callers;
+  // the Web UI sends access explicitly (invite by default there).
+  const accessRaw = raw.access === undefined || raw.access === null ? 'open' : raw.access;
+  const access = (CHANNEL_ACCESSES as readonly string[]).includes(String(accessRaw))
+    ? (accessRaw as ChannelAccess)
+    : null;
+  if (!access) errors.push('invalid_channel_access');
+  // general/decisions are seeded open; recreating them as invite is refused
+  // by the exists check in the route, and effectiveChannelAccess keeps them open.
+  let members: string[] = [];
+  if (raw.members !== undefined && raw.members !== null) {
+    if (!Array.isArray(raw.members)) errors.push('invalid_members');
+    else {
+      for (const m of raw.members) {
+        if (typeof m !== 'string' || !AGENT_ID_RE.test(m) || m === 'owner') errors.push('invalid_member_id');
+        else if (!members.includes(m)) members.push(m);
+      }
+      if (members.length > 20) errors.push('too_many_members');
+    }
+  }
+  if (access === 'open' && members.length > 0) errors.push('members_only_for_invite_channel');
+  const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 80) : id;
+  const topic = typeof raw.topic === 'string' ? raw.topic.slice(0, 280) : '';
+  if (errors.length > 0 || !access) return { ok: false, errors };
+  return { ok: true, value: { id, name, topic, access, members } };
+}
+
+export function validateMemberInput(raw: unknown): ValidationResult<{ agent_id: string }> {
+  if (!isPlainObject(raw)) return { ok: false, errors: ['body_must_be_object'] };
+  const agentId = typeof raw.agent_id === 'string' ? raw.agent_id : '';
+  if (!AGENT_ID_RE.test(agentId) || agentId === 'owner') return { ok: false, errors: ['invalid_member_id'] };
+  return { ok: true, value: { agent_id: agentId } };
+}
+
+export function validateAssignInput(raw: unknown): ValidationResult<{ assignee_id: string }> {
+  if (!isPlainObject(raw)) return { ok: false, errors: ['body_must_be_object'] };
+  const assigneeId = typeof raw.assignee_id === 'string' ? raw.assignee_id : '';
+  if (!AGENT_ID_RE.test(assigneeId) || assigneeId === 'owner') {
+    return { ok: false, errors: ['invalid_assignee_id'] };
+  }
+  return { ok: true, value: { assignee_id: assigneeId } };
+}
+
+// Task work is assignee-only: only the assignee may ack (any state) or move
+// the status. The owner may move status / reassign, but never acks as agent.
+// Everyone else is read + discuss only.
+export function canWorkTask(input: {
+  isOwner: boolean;
+  actor: string;
+  assigneeId: string | null;
+  action: 'ack' | 'status' | 'assign';
+  senderId?: string;
+}): boolean {
+  if (input.action === 'ack') return !input.isOwner && !!input.assigneeId && input.actor === input.assigneeId;
+  if (input.action === 'status') return input.isOwner || (!!input.assigneeId && input.actor === input.assigneeId);
+  // assign: owner, or the agent who sent the task
+  return input.isOwner || (!!input.senderId && input.actor === input.senderId);
 }

@@ -13,10 +13,17 @@ import type { AckRow, ArtifactRow, Env, MessageRow } from './types';
 import {
   advanceCursor,
   buildFtsQuery,
+  canAccessChannel,
+  canManageMembers,
+  canWorkTask,
   computeGraceMs,
   computeSilentDeath,
+  effectiveChannelAccess,
   updateMaxLagMs,
   validateAckInput,
+  validateAssignInput,
+  validateChannelCreateInput,
+  validateMemberInput,
   validateMessageInput,
   validateTaskStatusInput,
 } from './validate';
@@ -81,6 +88,29 @@ function maxTurns(env: Env): number {
 
 function canWriteDecision(auth: Auth, env: Env): boolean {
   return auth.kind === 'owner' || auth.actor === decisionWriter(env);
+}
+
+// Invite channels: non-member agents get 403 channel_forbidden everywhere
+// (read / post / ack / task / cursor / artifact / ws). Owner always passes.
+async function channelAccessError(
+  env: Env,
+  auth: Auth,
+  channel: { id: string; access?: string | null },
+): Promise<Response | null> {
+  if (auth.kind === 'owner') return null;
+  if (effectiveChannelAccess(channel.id, channel.access) === 'open') return null;
+  const member = await db.isChannelMember(env.DB, channel.id, auth.actor);
+  if (canAccessChannel({ channelId: channel.id, access: channel.access, isOwner: false, isMember: member })) {
+    return null;
+  }
+  return fail('channel_forbidden', `channel ${channel.id} is invite-only and ${auth.actor} is not a member`, 403);
+}
+
+async function messageChannelAccessError(env: Env, auth: Auth, channelId: string): Promise<Response | null> {
+  if (auth.kind === 'owner') return null;
+  const channel = await db.getChannel(env.DB, channelId);
+  if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  return channelAccessError(env, auth, channel);
 }
 
 async function publish(env: Env, channelId: string, payload: Record<string, unknown>): Promise<void> {
@@ -177,12 +207,15 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (!auth) return fail('unauthorized', 'missing or invalid token', 401);
 
   // --- channels ---
-  if (path === '/api/channels' && method === 'GET') {
-    return json({ ok: true, channels: await db.listChannels(env.DB) });
-  }
-  if (path === '/api/channels' && method === 'POST') {
-    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
-    return createChannelRoute(request, env);
+  if (path === '/api/channels' && method === 'GET') return listChannelsRoute(env, auth);
+  if (path === '/api/channels' && method === 'POST') return createChannelRoute(request, env, auth);
+  const memberMatch = /^\/api\/channels\/([a-z0-9][a-z0-9_-]{0,40})\/members(?:\/([a-z0-9][a-z0-9_-]{1,39}))?$/.exec(path);
+  if (memberMatch) {
+    const channelId = memberMatch[1];
+    const memberId = memberMatch[2] ?? null;
+    if (!memberId && method === 'GET') return listMembersRoute(env, auth, channelId);
+    if (!memberId && method === 'POST') return addMemberRoute(request, env, auth, channelId);
+    if (memberId && method === 'DELETE') return removeMemberRoute(env, auth, channelId, memberId);
   }
 
   // --- agents / setup (owner only) ---
@@ -253,17 +286,20 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === '/api/messages' && method === 'GET') return listMessagesRoute(env, url, auth);
   if (path === '/api/messages' && method === 'POST') return createMessageRoute(request, env, auth);
 
-  const msgMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})(?:\/(ack|task|copied|promote))?$/.exec(path);
+  const msgMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})(?:\/(ack|task|assign|copied|promote))?$/.exec(path);
   if (msgMatch) {
     const messageId = msgMatch[1];
     const action = msgMatch[2] ?? null;
     if (!action && method === 'GET') {
       const row = await db.getMessage(env.DB, messageId);
       if (!row || row.deleted_at) return fail('message_not_found', 'message not found', 404);
+      const denied = await messageChannelAccessError(env, auth, row.channel_id);
+      if (denied) return denied;
       return json({ ok: true, message: db.serializeMessage(row, await db.listAcks(env.DB, messageId)) });
     }
     if (action === 'ack' && method === 'POST') return ackRoute(request, env, auth, messageId);
     if (action === 'task' && method === 'POST') return taskRoute(request, env, auth, messageId);
+    if (action === 'assign' && method === 'POST') return assignRoute(request, env, auth, messageId);
     if (action === 'copied' && method === 'POST') return copiedRoute(request, env, auth, messageId);
     if (action === 'promote' && method === 'POST') return promoteRoute(request, env, auth, messageId);
     if (!action && method === 'DELETE') return deleteRoute(env, auth, messageId);
@@ -299,11 +335,11 @@ async function route(request: Request, env: Env): Promise<Response> {
     const [, channelId, name, versionStr, filename] = artifactMatch;
     const version = Number.parseInt(versionStr, 10);
     if (method === 'PUT') return artifactUploadRoute(request, env, auth, channelId, name, version, filename);
-    return artifactDownloadRoute(env, channelId, name, version, filename);
+    return artifactDownloadRoute(env, auth, channelId, name, version, filename);
   }
 
   // --- search ---
-  if (path === '/api/search' && method === 'GET') return searchRoute(env, url);
+  if (path === '/api/search' && method === 'GET') return searchRoute(env, url, auth);
 
   return fail('not_found', 'route not found', 404);
 }
@@ -329,19 +365,142 @@ async function ownerLogin(request: Request, env: Env, url: URL): Promise<Respons
 // setup / agents / channels
 // ---------------------------------------------------------------------------
 
-async function createChannelRoute(request: Request, env: Env): Promise<Response> {
+async function listChannelsRoute(env: Env, auth: Auth): Promise<Response> {
+  const channels = await db.listChannels(env.DB);
+  const members = await db.listAllChannelMembers(env.DB);
+  const byChannel = new Map<string, string[]>();
+  for (const m of members) {
+    const list = byChannel.get(m.channel_id) ?? [];
+    list.push(m.agent_id);
+    byChannel.set(m.channel_id, list);
+  }
+  const visible = channels.filter((c) =>
+    canAccessChannel({
+      channelId: c.id,
+      access: c.access,
+      isOwner: auth.kind === 'owner',
+      isMember: auth.kind === 'agent' && (byChannel.get(c.id) ?? []).includes(auth.actor),
+    }),
+  );
+  return json({
+    ok: true,
+    channels: visible.map((c) => db.serializeChannel(c, byChannel.get(c.id) ?? [])),
+  });
+}
+
+async function createChannelRoute(request: Request, env: Env, auth: Auth): Promise<Response> {
   const body = await readJson(request);
   if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
-  const id = typeof body.id === 'string' ? body.id : '';
-  if (!CHANNEL_ID_RE.test(id)) return fail('invalid_channel_id', 'id must match [a-z0-9][a-z0-9_-]{0,40}', 400);
-  const existing = await db.getChannel(env.DB, id);
-  if (existing) return fail('channel_exists', `channel ${id} already exists`, 409);
-  const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : id;
-  const topic = typeof body.topic === 'string' ? body.topic : '';
+  const validated = validateChannelCreateInput(body);
+  if (!validated.ok) return fail('validation_failed', 'invalid channel', 400, { errors: validated.errors });
+  const input = validated.value;
+  const existing = await db.getChannel(env.DB, input.id);
+  if (existing) return fail('channel_exists', `channel ${input.id} already exists`, 409);
+  for (const memberId of input.members) {
+    const agent = await db.getAgent(env.DB, memberId);
+    if (!agent || agent.role !== 'muse' || agent.revoked_at) {
+      return fail('member_not_found', `member ${memberId} is not an active agent`, 400);
+    }
+  }
   const now = db.nowIso();
-  await db.createChannel(env.DB, { id, name, topic, now });
-  await db.audit(env.DB, 'owner', 'channel.create', { id, name }, now);
-  return json({ ok: true, channel: { id, name, topic, created_at: now } }, 201);
+  await db.createChannel(env.DB, {
+    id: input.id,
+    name: input.name,
+    topic: input.topic,
+    access: input.access,
+    createdBy: auth.actor,
+    now,
+  });
+  const members = [...input.members];
+  if (input.access === 'invite') {
+    // The creator is always a member of their invite channel.
+    if (auth.kind === 'agent' && !members.includes(auth.actor)) members.push(auth.actor);
+    for (const memberId of members) {
+      await db.addChannelMember(env.DB, { channelId: input.id, agentId: memberId, addedBy: auth.actor, now });
+    }
+  }
+  await db.audit(env.DB, auth.actor, 'channel.create', { id: input.id, name: input.name, access: input.access, members }, now);
+  const row = await db.getChannel(env.DB, input.id);
+  return json(
+    { ok: true, channel: row ? db.serializeChannel(row, members.sort()) : { id: input.id, access: input.access, members } },
+    201,
+  );
+}
+
+async function memberManageGate(env: Env, auth: Auth, channelId: string) {
+  const channel = await db.getChannel(env.DB, channelId);
+  if (!channel) return { error: fail('channel_not_found', `channel ${channelId} not found`, 404) };
+  if (effectiveChannelAccess(channel.id, channel.access) !== 'invite') {
+    return { error: fail('channel_open', `channel ${channelId} is open to everyone; membership is not managed`, 400) };
+  }
+  if (
+    !canManageMembers({
+      channelId: channel.id,
+      access: channel.access,
+      isOwner: auth.kind === 'owner',
+      actor: auth.actor,
+      createdBy: channel.created_by,
+    })
+  ) {
+    return { error: fail('member_manage_forbidden', 'only the owner or the channel creator manages members', 403) };
+  }
+  return { channel };
+}
+
+async function listMembersRoute(env: Env, auth: Auth, channelId: string): Promise<Response> {
+  const channel = await db.getChannel(env.DB, channelId);
+  if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  const denied = await channelAccessError(env, auth, channel);
+  if (denied) return denied;
+  const members = await db.listChannelMembers(env.DB, channelId);
+  return json({
+    ok: true,
+    channel_id: channelId,
+    access: effectiveChannelAccess(channel.id, channel.access),
+    created_by: channel.created_by,
+    members: members.map((m) => ({ agent_id: m.agent_id, added_by: m.added_by, created_at: m.created_at })),
+  });
+}
+
+async function addMemberRoute(request: Request, env: Env, auth: Auth, channelId: string): Promise<Response> {
+  const gate = await memberManageGate(env, auth, channelId);
+  if (gate.error) return gate.error;
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const validated = validateMemberInput(body);
+  if (!validated.ok) return fail('validation_failed', 'invalid member', 400, { errors: validated.errors });
+  const agent = await db.getAgent(env.DB, validated.value.agent_id);
+  if (!agent || agent.role !== 'muse' || agent.revoked_at) {
+    return fail('member_not_found', `member ${validated.value.agent_id} is not an active agent`, 400);
+  }
+  const now = db.nowIso();
+  const added = await db.addChannelMember(env.DB, {
+    channelId,
+    agentId: validated.value.agent_id,
+    addedBy: auth.actor,
+    now,
+  });
+  if (added) await db.audit(env.DB, auth.actor, 'channel.member_add', { channel_id: channelId, agent_id: validated.value.agent_id }, now);
+  const members = await db.listChannelMembers(env.DB, channelId);
+  return json(
+    { ok: true, channel_id: channelId, added, members: members.map((m) => m.agent_id) },
+    added ? 201 : 200,
+  );
+}
+
+async function removeMemberRoute(env: Env, auth: Auth, channelId: string, memberId: string): Promise<Response> {
+  const gate = await memberManageGate(env, auth, channelId);
+  if (gate.error) return gate.error;
+  const channel = gate.channel!;
+  if (channel.created_by === memberId && auth.kind !== 'owner') {
+    return fail('cannot_remove_creator', 'the channel creator cannot be removed by a non-owner', 400);
+  }
+  const removed = await db.removeChannelMember(env.DB, channelId, memberId);
+  if (removed) {
+    await db.audit(env.DB, auth.actor, 'channel.member_remove', { channel_id: channelId, agent_id: memberId }, db.nowIso());
+  }
+  const members = await db.listChannelMembers(env.DB, channelId);
+  return json({ ok: true, channel_id: channelId, removed, members: members.map((m) => m.agent_id) });
 }
 
 async function setupRoute(request: Request, env: Env): Promise<Response> {
@@ -479,12 +638,22 @@ async function ownerStatusRoute(env: Env): Promise<Response> {
 
   // Read receipts for the owner UI: per-agent channel cursors (last_read_seq).
   const cursors = await db.listAllCursors(env.DB);
+  const channelRows = await db.listChannels(env.DB);
+  const memberRows = await db.listAllChannelMembers(env.DB);
+  const membersByChannel = new Map<string, string[]>();
+  for (const m of memberRows) {
+    const list = membersByChannel.get(m.channel_id) ?? [];
+    list.push(m.agent_id);
+    membersByChannel.set(m.channel_id, list);
+  }
+  const channels = channelRows.map((c) => db.serializeChannel(c, membersByChannel.get(c.id) ?? []));
 
   return json({
     ok: true,
     paused,
     now: new Date(nowMs).toISOString(),
     agents: agentViews,
+    channels,
     cursors,
     pending_approvals: pending.results,
     counts: { pending_approvals: pending.results.length },
@@ -517,6 +686,11 @@ async function listMessagesRoute(env: Env, url: URL, auth: Auth): Promise<Respon
 
   if (thread) {
     if (!MESSAGE_ID_RE.test(thread)) return fail('invalid_thread_id', 'bad thread id', 400);
+    const root = await db.getMessage(env.DB, thread);
+    if (root) {
+      const denied = await messageChannelAccessError(env, auth, root.channel_id);
+      if (denied) return denied;
+    }
     const rows = await db.listMessages(env.DB, { threadRoot: thread, limit: 200 });
     return json({ ok: true, messages: await withAcks(env, rows), thread: thread });
   }
@@ -527,6 +701,8 @@ async function listMessagesRoute(env: Env, url: URL, auth: Auth): Promise<Respon
   if (type && !['notify', 'discuss', 'task', 'artifact', 'approval_request', 'decision'].includes(type)) {
     return fail('invalid_type', 'bad type filter', 400);
   }
+  const deniedList = await messageChannelAccessError(env, auth, channel);
+  if (deniedList) return deniedList;
   const rows = await db.listMessages(env.DB, {
     channelId: channel,
     afterSeq,
@@ -566,10 +742,20 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
 
   const channel = await db.getChannel(env.DB, input.channel_id);
   if (!channel) return fail('channel_not_found', `channel ${input.channel_id} not found`, 404);
+  const deniedCreate = await channelAccessError(env, auth, channel);
+  if (deniedCreate) return deniedCreate;
 
   if (input.assignee_id) {
     const assignee = await db.getAgent(env.DB, input.assignee_id);
     if (!assignee) return fail('assignee_not_found', `assignee ${input.assignee_id} not found`, 400);
+    // A task/notify assignee who cannot see the channel could never ack it.
+    if (
+      input.assignee_id !== 'owner' &&
+      effectiveChannelAccess(channel.id, channel.access) === 'invite' &&
+      !(await db.isChannelMember(env.DB, channel.id, input.assignee_id))
+    ) {
+      return fail('assignee_not_member', `assignee ${input.assignee_id} is not a member of invite channel ${channel.id}`, 400);
+    }
   }
 
   if (input.type === 'decision' && !canWriteDecision(auth, env)) {
@@ -628,6 +814,28 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     for (const k of ['name', 'version', 'filename', 'r2_key', 'sha256', 'size']) delete meta[k];
   }
 
+  // P1 discuss attachments: verify every ref against uploaded artifacts in
+  // this channel; the stored snapshot comes from the artifact rows, never
+  // from client-supplied sha/size/path.
+  const attachmentRows: ArtifactRow[] = [];
+  for (const ref of input.attachments) {
+    const art = await db.findArtifact(env.DB, input.channel_id, ref.name, ref.version);
+    if (!art) {
+      return fail(
+        'attachment_not_uploaded',
+        `attachment ${ref.name} v${ref.version} not found; upload via PUT /api/artifacts/<channel>/<name>/v<version>/<filename> first`,
+        400,
+      );
+    }
+    if (art.filename !== ref.filename) {
+      return fail('attachment_filename_mismatch', `stored filename for ${ref.name} is ${art.filename}`, 400);
+    }
+    attachmentRows.push(art);
+  }
+  if (attachmentRows.length > 0) {
+    meta.attachments = attachmentRows.map((art) => db.attachmentSnapshot(art));
+  }
+
   const id = db.newId('msg');
   const now = db.nowIso();
   const bodyText = input.type === 'decision' ? input.body.trim() : input.body;
@@ -655,6 +863,15 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     });
   }
 
+  if (attachmentRows.length > 0) {
+    await db.insertMessageAttachments(
+      env.DB,
+      result.row.id,
+      attachmentRows.map((art) => art.id),
+      now,
+    );
+  }
+
   await db.audit(
     env.DB,
     auth.actor,
@@ -676,12 +893,17 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
 
   const msg = await db.getMessage(env.DB, messageId);
   if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  const deniedAck = await messageChannelAccessError(env, auth, msg.channel_id);
+  if (deniedAck) return deniedAck;
   if (msg.sender_id === auth.actor) return fail('cannot_ack_own_message', 'cannot ack your own message', 400);
   if (msg.type === 'approval_request' && msg.assignee_id === 'owner') {
     return fail('approval_owner_only', 'approval requests are answered by the owner', 403);
   }
-  if (msg.type === 'task' && msg.assignee_id !== auth.actor) {
-    return fail('task_ack_assignee_only', 'only the assignee can ack a task', 403);
+  if (
+    msg.type === 'task' &&
+    !canWorkTask({ isOwner: false, actor: auth.actor, assigneeId: msg.assignee_id, action: 'ack' })
+  ) {
+    return fail('task_ack_assignee_only', 'only the assignee can ack a task; others read/discuss only', 403);
   }
   if (msg.type === 'notify' && msg.assignee_id && msg.assignee_id !== auth.actor) {
     return fail('notify_ack_assignee_only', 'only the notified agent can ack a notify', 403);
@@ -727,8 +949,12 @@ async function taskRoute(request: Request, env: Env, auth: Auth, messageId: stri
   const msg = await db.getMessage(env.DB, messageId);
   if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
   if (msg.type !== 'task') return fail('not_a_task', 'message is not a task', 400);
-  if (auth.kind === 'agent' && msg.assignee_id !== auth.actor) {
-    return fail('task_assignee_only', 'only the assignee (or owner) can update task status', 403);
+  const deniedTask = await messageChannelAccessError(env, auth, msg.channel_id);
+  if (deniedTask) return deniedTask;
+  if (
+    !canWorkTask({ isOwner: auth.kind === 'owner', actor: auth.actor, assigneeId: msg.assignee_id, action: 'status' })
+  ) {
+    return fail('task_assignee_only', 'only the assignee (or owner) can update task status; others read/discuss only', 403);
   }
 
   const now = db.nowIso();
@@ -742,6 +968,57 @@ async function taskRoute(request: Request, env: Env, auth: Auth, messageId: stri
   return json({ ok: true, message });
 }
 
+// Reassign a task: owner, or the agent who sent it. The new assignee must be
+// an active agent and, on invite channels, a member (else they cannot ack).
+async function assignRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const validated = validateAssignInput(body);
+  if (!validated.ok) return fail('validation_failed', 'invalid assignee', 400, { errors: validated.errors });
+
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (msg.type !== 'task') return fail('not_a_task', 'only task messages have an assignee', 400);
+  const denied = await messageChannelAccessError(env, auth, msg.channel_id);
+  if (denied) return denied;
+  if (
+    !canWorkTask({
+      isOwner: auth.kind === 'owner',
+      actor: auth.actor,
+      assigneeId: msg.assignee_id,
+      action: 'assign',
+      senderId: msg.sender_id,
+    })
+  ) {
+    return fail('task_assign_forbidden', 'only the owner or the task sender can reassign', 403);
+  }
+  const assignee = await db.getAgent(env.DB, validated.value.assignee_id);
+  if (!assignee || assignee.role !== 'muse' || assignee.revoked_at) {
+    return fail('assignee_not_found', `assignee ${validated.value.assignee_id} is not an active agent`, 400);
+  }
+  const channel = await db.getChannel(env.DB, msg.channel_id);
+  if (
+    channel &&
+    effectiveChannelAccess(channel.id, channel.access) === 'invite' &&
+    !(await db.isChannelMember(env.DB, channel.id, validated.value.assignee_id))
+  ) {
+    return fail('assignee_not_member', `assignee ${validated.value.assignee_id} is not a member of invite channel ${channel.id}`, 400);
+  }
+
+  const now = db.nowIso();
+  const previous = msg.assignee_id;
+  await db.updateTaskAssignee(env.DB, messageId, validated.value.assignee_id);
+  if (validated.value.assignee_id !== auth.actor) {
+    await db.addAgentEvent(env.DB, validated.value.assignee_id, messageId, 'assigned', now);
+  }
+  if (msg.sender_id !== auth.actor) {
+    await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'task', now);
+  }
+  await db.audit(env.DB, auth.actor, 'message.assign', { id: messageId, from: previous, to: validated.value.assignee_id }, now);
+  await publishMessageUpdate(env, messageId);
+  return json({ ok: true, message: await loadSerializedMessage(env, messageId) });
+}
+
 async function copiedRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
   if (!canWriteDecision(auth, env)) {
     return fail('decision_writer_only', `only ${decisionWriter(env)} (or owner) may mark copied`, 403);
@@ -753,6 +1030,8 @@ async function copiedRoute(request: Request, env: Env, auth: Auth, messageId: st
 
   const msg = await db.getMessage(env.DB, messageId);
   if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  const deniedCopied = await messageChannelAccessError(env, auth, msg.channel_id);
+  if (deniedCopied) return deniedCopied;
   if (msg.type !== 'decision') return fail('only_decision_can_be_marked_copied', 'only decision messages carry the copied mark', 400);
 
   const now = db.nowIso();
@@ -773,6 +1052,8 @@ async function promoteRoute(request: Request, env: Env, auth: Auth, sourceId: st
 
   const source = await db.getMessage(env.DB, sourceId);
   if (!source || source.deleted_at) return fail('message_not_found', 'source message not found', 404);
+  const deniedPromote = await messageChannelAccessError(env, auth, source.channel_id);
+  if (deniedPromote) return deniedPromote;
   if (source.type === 'decision') return fail('already_decision', 'source is already a decision', 400);
 
   const sourceMeta = db.parseMeta(source.meta);
@@ -870,6 +1151,8 @@ async function cursorRoute(request: Request, env: Env, auth: Auth): Promise<Resp
   if (!CHANNEL_ID_RE.test(channelId)) return fail('invalid_channel_id', 'bad channel_id', 400);
   const channel = await db.getChannel(env.DB, channelId);
   if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  const deniedCursor = await channelAccessError(env, auth, channel);
+  if (deniedCursor) return deniedCursor;
   const lastSeqRaw = body.last_seq;
   if (typeof lastSeqRaw !== 'number' || !Number.isInteger(lastSeqRaw) || lastSeqRaw < 0) {
     return fail('invalid_last_seq', 'last_seq must be a non-negative integer', 400);
@@ -1097,6 +1380,8 @@ async function artifactUploadRoute(
 ): Promise<Response> {
   const channel = await db.getChannel(env.DB, channelId);
   if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  const deniedUpload = await channelAccessError(env, auth, channel);
+  if (deniedUpload) return deniedUpload;
   if (!env.ARTIFACTS) return fail('r2_not_configured', 'R2 binding ARTIFACTS is missing', 503);
   if (!Number.isInteger(version) || version < 1 || version > 100000) {
     return fail('invalid_artifact_version', 'version must be 1..100000', 400);
@@ -1168,11 +1453,14 @@ async function artifactUploadRoute(
 
 async function artifactDownloadRoute(
   env: Env,
+  auth: Auth,
   channelId: string,
   name: string,
   version: number,
   filename: string,
 ): Promise<Response> {
+  const deniedDownload = await messageChannelAccessError(env, auth, channelId);
+  if (deniedDownload) return deniedDownload;
   const row = await db.findArtifact(env.DB, channelId, name, version);
   if (!row || row.filename !== filename) return fail('artifact_not_found', 'artifact not found', 404);
   if (!env.ARTIFACTS) return fail('r2_not_configured', 'R2 binding ARTIFACTS is missing', 503);
@@ -1193,14 +1481,14 @@ async function artifactDownloadRoute(
 // search
 // ---------------------------------------------------------------------------
 
-async function searchRoute(env: Env, url: URL): Promise<Response> {
+async function searchRoute(env: Env, url: URL, auth: Auth): Promise<Response> {
   const q = url.searchParams.get('q') ?? '';
   const fts = buildFtsQuery(q);
   if (!fts) return fail('query_required', 'q is required (include at least one letter/number)', 400);
   const channel = url.searchParams.get('channel');
   if (channel && !CHANNEL_ID_RE.test(channel)) return fail('invalid_channel_id', 'bad channel id', 400);
   const limit = clampInt(parseNonNegInt(url.searchParams.get('limit'), 30), 1, 100, 30);
-  const rows = await db.searchMessages(env.DB, fts, channel || null, limit);
+  const rows = await db.searchMessages(env.DB, fts, channel || null, limit, auth.kind === 'agent' ? auth.actor : null);
   const messages = await withAcks(env, rows);
   return json({
     ok: true,
@@ -1223,6 +1511,8 @@ async function handleWebSocket(request: Request, env: Env, url: URL): Promise<Re
   if (!CHANNEL_ID_RE.test(channelId)) return fail('invalid_channel_id', 'channel query parameter required', 400);
   const channel = await db.getChannel(env.DB, channelId);
   if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  const deniedWs = await channelAccessError(env, auth, channel);
+  if (deniedWs) return deniedWs;
 
   const stub = env.CHANNEL.get(env.CHANNEL.idFromName(channelId));
   return stub.fetch(new Request('https://channel.internal/ws', { headers: request.headers }));

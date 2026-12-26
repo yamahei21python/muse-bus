@@ -16,8 +16,22 @@ CREATE TABLE IF NOT EXISTS channels (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
   topic TEXT NOT NULL DEFAULT '',
+  -- 'open': every agent participates (general / decisions).
+  -- 'invite': only channel_members (plus owner) can read, post or wake.
+  access TEXT NOT NULL DEFAULT 'open' CHECK (access IN ('open', 'invite')),
+  created_by TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS channel_members (
+  channel_id TEXT NOT NULL REFERENCES channels(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  added_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (channel_id, agent_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_channel_members_agent ON channel_members (agent_id, channel_id);
 
 CREATE TABLE IF NOT EXISTS messages (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -80,6 +94,20 @@ CREATE TABLE IF NOT EXISTS artifacts (
   created_at TEXT NOT NULL,
   UNIQUE (channel_id, name, version)
 );
+
+-- P1: discuss messages may carry multiple uploaded artifacts, ordered.
+-- Artifact-type messages keep their single meta ref and have no rows here.
+CREATE TABLE IF NOT EXISTS message_attachments (
+  message_id TEXT NOT NULL REFERENCES messages(id),
+  artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+  position INTEGER NOT NULL CHECK (position >= 0),
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (message_id, artifact_id),
+  UNIQUE (message_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_attachments_artifact
+  ON message_attachments (artifact_id, message_id);
 
 CREATE TABLE IF NOT EXISTS agent_status (
   agent_id TEXT PRIMARY KEY REFERENCES agents(id),

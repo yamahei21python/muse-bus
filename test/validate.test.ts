@@ -133,6 +133,40 @@ describe('validateMessageInput', () => {
     expect(okPointer.ok).toBe(true);
   });
 
+  it('discuss attachments (P1): multiple refs + long body, empty body allowed', () => {
+    const refs = [
+      { name: 'upload-1', version: 1, filename: 'a.jpg' },
+      { name: 'upload-2', version: 1, filename: 'b.pdf' },
+    ];
+    const ok = validateMessageInput(base({ body: 'x'.repeat(4000), attachments: refs }));
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.value.attachments).toEqual(refs);
+    // attachment-only send (file dropped with no text)
+    expect(validateMessageInput(base({ body: '', attachments: refs })).ok).toBe(true);
+    // plain discuss without attachments still needs a body (unchanged)
+    expect(errorsOf(base({ body: '' }))).toContain('body_too_short');
+    expect(errorsOf(base({ body: '', attachments: [] }))).toContain('body_too_short');
+  });
+
+  it('discuss attachments (P1): shape, duplicates, cap, discuss-only', () => {
+    const ref = { name: 'upload-1', version: 1, filename: 'a.jpg' };
+    expect(errorsOf(base({ attachments: 'nope' }))).toContain('invalid_attachments');
+    expect(errorsOf(base({ attachments: [{ name: '../x', version: 1, filename: 'a.jpg' }] }))).toContain(
+      'invalid_artifact_name',
+    );
+    expect(errorsOf(base({ attachments: [ref, ref] }))).toContain('duplicate_attachment');
+    const many = Array.from({ length: 11 }, (_, i) => ({ name: `upload-${i}`, version: 1, filename: 'a.jpg' }));
+    expect(errorsOf(base({ attachments: many }))).toContain('too_many_attachments');
+    expect(errorsOf(base({ type: 'task', assignee_id: 'muse-mac', task_status: 'todo', attachments: [ref] }))).toContain(
+      'attachments_only_for_discuss',
+    );
+    expect(
+      errorsOf(base({ type: 'artifact', artifact: ref, attachments: [ref] })),
+    ).toContain('attachments_only_for_discuss');
+    // client may not forge the server-written snapshot via meta
+    expect(errorsOf(base({ meta: { attachments: [ref] } }))).toContain('meta_key_reserved:attachments');
+  });
+
   it('rejects reserved meta keys and oversized meta', () => {
     expect(errorsOf(base({ meta: { copied: { ref: 'x' } } }))).toContain('meta_key_reserved:copied');
     expect(errorsOf(base({ meta: { promoted_to: 'msg_x' } }))).toContain('meta_key_reserved:promoted_to');
