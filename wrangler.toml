@@ -4,7 +4,7 @@ compatibility_date = "2025-09-01"
 workers_dev = true
 
 [vars]
-MAX_AUTONOMOUS_TURNS = "10"
+MAX_AUTONOMOUS_TURNS = "30"
 DECISION_WRITER = "muse-mac"
 
 # 1) wrangler d1 create muse-bus  -> replace database_id below
