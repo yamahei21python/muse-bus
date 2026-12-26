@@ -58,8 +58,6 @@ export function renderAppHtml(): string {
   .sidebar h3 { font-size: 12px; color: var(--muted); margin: 12px 0 6px; text-transform: uppercase; letter-spacing: .05em; }
   .chanBtn { display: block; width: 100%; text-align: left; margin-bottom: 4px; padding: 6px 8px; }
   .chanBtn.active { background: #29405e; border-color: var(--accent); }
-  .chanBtn.archived { opacity: .55; }
-  #archivedBadge { border-color: var(--warn); color: var(--warn); }
   .pendingCard { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin-bottom: 8px; font-size: 12px; }
   .pendingCard .pbody { margin: 4px 0; white-space: pre-wrap; max-height: 80px; overflow: hidden; }
   .pendingCard .noteInput { width: 100%; margin: 4px 0; }
@@ -152,10 +150,7 @@ export function renderAppHtml(): string {
     <aside class="sidebar">
       <h3>チャンネル</h3>
       <div id="channels"></div>
-      <details id="archivedFold" class="fold">
-      <summary>アーカイブ済み <span id="archivedCount" class="badge">0</span></summary>
-      <div id="archivedChannels"></div>
-      </details>
+      <div id="archivePanel"></div>
       <div id="memberPanel"></div>
       <details id="channelCreateFold" class="fold">
       <summary>チャンネル作成</summary>
@@ -176,10 +171,6 @@ export function renderAppHtml(): string {
     <main class="feedPane">
       <div id="feedHead" class="feedHead">
         <strong id="chTitle"></strong>
-        <span id="archivedBadge" class="badge" hidden>アーカイブ中（閲覧のみ）</span>
-        <button id="archiveToggleBtn" hidden>アーカイブ</button>
-        <button id="exportMdBtn" title="全メッセージをMarkdownでダウンロード">export md</button>
-        <button id="exportJsonBtn" title="全メッセージをJSONでダウンロード">export json</button>
         <span id="threadCtxHead" class="threadCtx"></span>
         <input id="searchInput" placeholder="全文検索 (FTS)">
         <button id="searchBtn">検索</button>
@@ -311,9 +302,11 @@ export function renderAppHtml(): string {
   function setComposerError(msg){ $('composerErr').textContent = msg || ''; }
   function setSending(on){
     state.sending = on;
-    $('sendBtn').disabled = on || currentArchived();
+    var cur = currentChannel();
+    var archived = !!(cur && cur.archived_at);
+    $('sendBtn').disabled = on || archived;
     $('sendBtn').textContent = on ? '送信中…' : '送信';
-    $('attachBtn').disabled = on || currentArchived();
+    $('attachBtn').disabled = on || archived;
   }
 
   $('loginBtn').onclick = async function(){
@@ -355,7 +348,7 @@ export function renderAppHtml(): string {
     renderChannels();
     await refreshStatus();
     var hash = (location.hash || '').replace('#ch=', '');
-    var firstActive = state.channels.find(function(c){ return !c.archived_at; });
+    var firstActive = state.channels.filter(function(c){ return !c.archived_at; })[0];
     var initial = state.channels.some(function(c){ return c.id === hash; }) ? hash : (firstActive ? firstActive.id : (state.channels[0] ? state.channels[0].id : ''));
     if (initial) { try { await selectChannel(initial); } catch (e) {} }
   }
@@ -369,63 +362,59 @@ export function renderAppHtml(): string {
       return '<option value="' + esc(a.id) + '"' + (a.id === selected ? ' selected' : '') + '>' + esc(a.name || a.id) + '</option>';
     }).join('');
   }
-  function isArchivedChannel(c){ return !!(c && c.archived_at); }
-  function currentArchived(){ return isArchivedChannel(currentChannel()); }
-  function channelButton(c){
-    var label = (c.name || c.id) + (c.access === 'invite' ? ' 🔒' : '') + (isArchivedChannel(c) ? ' (アーカイブ済み)' : '');
-    return '<button class="chanBtn' + (c.id === state.current ? ' active' : '') + (isArchivedChannel(c) ? ' archived' : '') + '" data-channel="' + esc(c.id) + '">' + esc(label) + '</button>';
+  function chanBtn(c){
+    var label = (c.name || c.id) + (c.access === 'invite' ? ' 🔒' : '') + (c.archived_at ? ' (アーカイブ済み)' : '');
+    return '<button class="chanBtn' + (c.id === state.current ? ' active' : '') + '" data-channel="' + esc(c.id) + '">' + esc(label) + '</button>';
   }
   function renderChannels(){
-    // Archived channels live in their own collapsed fold below the active
-    // list; the fold element itself is static HTML so its open state
-    // survives the 5s status re-render.
-    var active = state.channels.filter(function(c){ return !isArchivedChannel(c); });
-    var archived = state.channels.filter(isArchivedChannel);
-    $('channels').innerHTML = active.map(channelButton).join('');
-    $('archivedChannels').innerHTML = archived.length ? archived.map(channelButton).join('') : '<div class="muted">なし</div>';
-    $('archivedCount').textContent = String(archived.length);
+    var active = state.channels.filter(function(c){ return !c.archived_at; });
+    var archived = state.channels.filter(function(c){ return !!c.archived_at; });
+    var html = active.map(chanBtn).join('');
+    if (archived.length) {
+      var open = archived.some(function(c){ return c.id === state.current; });
+      html += '<details class="fold"' + (open ? ' open' : '') + '><summary>アーカイブ済み (' + archived.length + ')</summary>' +
+        archived.map(chanBtn).join('') + '</details>';
+    }
+    $('channels').innerHTML = html;
+    renderArchivePanel();
     renderMemberPanel();
-    renderArchiveControls();
   }
-  function renderArchiveControls(){
+  function renderArchivePanel(){
     var c = currentChannel();
-    var archived = isArchivedChannel(c);
-    $('archivedBadge').hidden = !archived;
-    var toggle = $('archiveToggleBtn');
-    // general / decisions can never be archived (server also refuses).
-    toggle.hidden = !c || c.id === 'general' || c.id === 'decisions';
-    toggle.textContent = archived ? '復元' : 'アーカイブ';
-    $('exportMdBtn').hidden = !c;
-    $('exportJsonBtn').hidden = !c;
-    // Archived = read-only: composer disabled until unarchived.
-    $('cBody').disabled = archived;
-    $('cBody').placeholder = archived
-      ? 'アーカイブ中（閲覧のみ。復元すると投稿できます）'
-      : '本文 (Enter で送信、Shift+Enter で改行、画像は貼り付け可)';
-    $('sendBtn').disabled = archived || state.sending;
-    $('attachBtn').disabled = archived || state.sending;
+    var el = $('archivePanel');
+    if (!c) { el.innerHTML = ''; return; }
+    var archived = !!c.archived_at;
+    el.innerHTML = '<div class="muted" style="margin:4px 0">' +
+      (archived ? 'アーカイブ済み (' + esc(fmtDateTime(c.archived_at)) + ')。投稿・添付はできません。' : '') +
+      '<div style="display:flex;gap:4px;margin-top:4px">' +
+      '<button data-action="' + (archived ? 'unarchive' : 'archive') + '">' + (archived ? 'アーカイブ解除' : 'チャンネルをアーカイブ') + '</button>' +
+      '<button data-action="export">export</button></div></div>';
+    var body = $('cBody'), send = $('sendBtn'), attach = $('attachBtn');
+    if (body) body.disabled = archived;
+    if (send) send.disabled = archived;
+    if (attach) attach.disabled = archived;
   }
-  $('archiveToggleBtn').onclick = async function(){
-    var c = currentChannel();
-    if (!c) return;
-    var archived = isArchivedChannel(c);
-    var msg = archived
-      ? ('#' + c.id + ' を復元する？（投稿・ack・起床が再開）')
-      : ('#' + c.id + ' をアーカイブする？（閲覧とexportのみ可、投稿・ack・起床は停止）');
-    if (!window.confirm(msg)) return;
+  document.addEventListener('click', async function(ev){
+    var btn = ev.target && ev.target.closest ? ev.target.closest('#archivePanel button[data-action]') : null;
+    if (!btn || !state.current) return;
+    var action = btn.getAttribute('data-action');
     try {
-      await api('/api/channels/' + encodeURIComponent(c.id) + (archived ? '/unarchive' : '/archive'), { method: 'POST' });
+      if (action === 'export') {
+        var data = await api('/api/channels/' + encodeURIComponent(state.current) + '/export');
+        var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'muse-bus-' + state.current + '-export.json';
+        a.click();
+        setTimeout(function(){ URL.revokeObjectURL(a.href); }, 5000);
+        return;
+      }
+      if (!window.confirm(state.current + ' を' + (action === 'archive' ? 'アーカイブする？投稿・添付が止まり、signal/unreadから外れます。データは保持されます。' : 'アーカイブ解除する？'))) return;
+      await api('/api/channels/' + encodeURIComponent(state.current) + '/' + action, { method: 'POST', body: {} });
       await refreshChannels();
       await refreshStatus();
-      renderFeed();
     } catch (e) { window.alert(e.message); }
-  };
-  function downloadExport(format){
-    if (!state.current) return;
-    window.location.href = '/api/channels/' + encodeURIComponent(state.current) + '/export?format=' + format;
-  }
-  $('exportMdBtn').onclick = function(){ downloadExport('md'); };
-  $('exportJsonBtn').onclick = function(){ downloadExport('json'); };
+  });
   function renderMemberPanel(){
     var c = currentChannel();
     var el = $('memberPanel');
@@ -484,12 +473,10 @@ export function renderAppHtml(): string {
       await refreshStatus();
     } catch (e) { window.alert(e.message); }
   });
-  function onChannelListClick(ev){
+  $('channels').addEventListener('click', function(ev){
     var b = ev.target.closest ? ev.target.closest('button[data-channel]') : null;
     if (b) selectChannel(b.getAttribute('data-channel'));
-  }
-  $('channels').addEventListener('click', onChannelListClick);
-  $('archivedChannels').addEventListener('click', onChannelListClick);
+  });
 
   async function selectChannel(id){
     if (state.current && state.current !== id) saveDraft();
@@ -501,7 +488,8 @@ export function renderAppHtml(): string {
     location.hash = 'ch=' + id;
     renderChannels();
     renderThreadCtx();
-    $('chTitle').textContent = '#' + id;
+    var cur = currentChannel();
+    $('chTitle').textContent = '#' + id + (cur && cur.archived_at ? ' (アーカイブ済み)' : '');
     var gen = state.loadGen;
     await loadTail(id);
     if (gen !== state.loadGen) return;
@@ -582,9 +570,6 @@ export function renderAppHtml(): string {
         }
       } else if (p.kind === 'delete') {
         state.messages = state.messages.filter(function(m){ return m.id !== p.id && m.thread_id !== p.id; });
-        renderFeed();
-      } else if (p.kind === 'channel_archive') {
-        refreshChannels();
         renderFeed();
       } else if (p.kind === 'control') {
         state.paused = !!p.paused;
@@ -732,7 +717,7 @@ export function renderAppHtml(): string {
     if (m.type === 'approval_request') {
       h += '<div class="approval">承認: <span class="badge appr-' + esc(m.approval_status || 'pending') + '">' + esc(m.approval_status || 'pending') + '</span>';
       if (m.approval_decided_by) h += ' by ' + esc(displayName(m.approval_decided_by)) + ' @ ' + esc(fmtDateTime(m.approval_decided_at)) + (m.approval_note ? ' — ' + esc(m.approval_note) : '');
-      if (m.approval_status === 'pending' && !currentArchived()) {
+      if (m.approval_status === 'pending') {
         h += ' <input class="noteInput" data-note-for="' + esc(m.id) + '" placeholder="note (任意)">';
         h += ' <button data-action="approve" data-id="' + esc(m.id) + '">承認</button> <button data-action="deny" class="danger" data-id="' + esc(m.id) + '">拒否</button>';
       }
@@ -749,9 +734,8 @@ export function renderAppHtml(): string {
     }
     h += renderReads(m);
     h += '<div class="mact">';
-    if (!currentArchived()) h += '<button data-action="reply" data-root="' + esc(m.thread_id || m.id) + '">返信</button> ';
+    h += '<button data-action="reply" data-root="' + esc(m.thread_id || m.id) + '">返信</button> ';
     h += '<button data-action="thread" data-root="' + esc(m.thread_id || m.id) + '">スレッド表示</button> ';
-    if (currentArchived()) { h += '</div></div>'; return h; }
     if (m.type === 'task') {
       ['todo', 'doing', 'done'].forEach(function(s){
         h += '<button data-action="task" data-id="' + esc(m.id) + '" data-status="' + s + '"' + (m.task_status === s ? ' class="on"' : '') + '>' + s + '</button> ';
@@ -1015,7 +999,6 @@ export function renderAppHtml(): string {
     });
   }
   function addFiles(list){
-    if (currentArchived()) { setComposerError('アーカイブ中は添付できません（復元してください）'); return; }
     pendingSendKey = null;
     Array.prototype.forEach.call(list || [], function(f){
       if (pendingFiles.length >= MAX_ATTACHMENTS) { setComposerError('添付は1件に' + MAX_ATTACHMENTS + 'ファイルまでです'); return; }
@@ -1163,7 +1146,6 @@ export function renderAppHtml(): string {
 
   async function sendMessage(){
     if (state.sending) return;
-    if (currentArchived()) { setComposerError('アーカイブ中は投稿できません（復元してください）'); return; }
     var body = $('cBody').value;
     if (!body.trim() && !pendingFiles.length) { $('cBody').focus(); return; }
     setComposerError('');

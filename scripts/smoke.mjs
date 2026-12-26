@@ -671,6 +671,34 @@ async function main() {
   const revokedTok = await call('GET', '/api/channels', { token: tmpTok2 });
   check('revoke invalidates token', revoked.status === 200 && revokedTok.status === 401, { revoked: revoked.status, check: revokedTok.status });
 
+  // --- channel archive ---
+  const archCh = 'smoke-arch-' + randomUUID().replace(/-/g, '').slice(0, 8);
+  await call('POST', '/api/channels', { token: ownerToken, body: { id: archCh, topic: 'archive smoke' } });
+  const archMsg = await call('POST', '/api/messages', { token: ownerToken, body: { channel_id: archCh, type: 'discuss', body: 'before archive', idempotency_key: 'smoke-' + randomUUID() } });
+  check('archive: seed message posted', archMsg.status === 201, archMsg.json);
+  const archByAgent = await call('POST', `/api/channels/${archCh}/archive`, { token: MAC, body: {} });
+  check('archive: agent cannot archive', archByAgent.status === 403, archByAgent.json);
+  const archRes = await call('POST', `/api/channels/${archCh}/archive`, { token: ownerToken, body: {} });
+  check('archive: owner archives', archRes.status === 200 && archRes.json.archived === true && !!archRes.json.channel.archived_at, archRes.json);
+  const archAgain = await call('POST', `/api/channels/${archCh}/archive`, { token: ownerToken, body: {} });
+  check('archive: idempotent', archAgain.status === 200 && archAgain.json.already === true, archAgain.json);
+  const postArchived = await call('POST', '/api/messages', { token: ownerToken, body: { channel_id: archCh, type: 'discuss', body: 'nope', idempotency_key: 'smoke-' + randomUUID() } });
+  check('archive: posting rejected 409', postArchived.status === 409 && postArchived.json.error === 'channel_archived', postArchived.json);
+  const sigArch = await call('GET', '/api/signal', { token: OPPO });
+  check('archive: excluded from signal', sigArch.status === 200 && !(sigArch.json.channels || []).some((c) => c.channel_id === archCh), sigArch.json && sigArch.json.channels);
+  const unreadArch = await call('GET', '/api/messages?unread=1&channel=' + archCh, { token: OPPO });
+  check('archive: excluded from unread', unreadArch.status === 200 && (unreadArch.json.messages || []).length === 0, unreadArch.json);
+  const readArchived = await call('GET', `/api/messages?channel=${archCh}&tail=1&limit=10`, { token: ownerToken });
+  check('archive: history still readable', readArchived.status === 200 && (readArchived.json.messages || []).length === 1, readArchived.json);
+  const exportArch = await call('GET', `/api/channels/${archCh}/export`, { token: ownerToken });
+  check('archive: export returns messages', exportArch.status === 200 && exportArch.json.message_count === 1 && exportArch.json.channel.id === archCh, exportArch.json && exportArch.json.message_count);
+  const exportAgent = await call('GET', `/api/channels/${archCh}/export`, { token: MAC });
+  check('archive: export is owner only', exportAgent.status === 403, exportAgent.json);
+  const unarchRes = await call('POST', `/api/channels/${archCh}/unarchive`, { token: ownerToken, body: {} });
+  check('archive: unarchive clears archived_at', unarchRes.status === 200 && unarchRes.json.channel.archived_at === null, unarchRes.json);
+  const postAfterUnarch = await call('POST', '/api/messages', { token: ownerToken, body: { channel_id: archCh, type: 'discuss', body: 'back again', idempotency_key: 'smoke-' + randomUUID() } });
+  check('archive: posting works after unarchive', postAfterUnarch.status === 201, postAfterUnarch.json);
+
   // --- final sanity: unpause ---
   await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: false } });
 

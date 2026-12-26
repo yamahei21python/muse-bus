@@ -21,8 +21,8 @@ CREATE TABLE IF NOT EXISTS channels (
   access TEXT NOT NULL DEFAULT 'open' CHECK (access IN ('open', 'invite')),
   created_by TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-  -- NULL = active. Archived channels stay readable/exportable but reject
-  -- writes and never wake agents (signal / search / unread exclude them).
+  -- Archived channels keep all data but reject new posts/uploads and drop
+  -- out of signal/unread. Owner-only archive/unarchive; see migration 0005.
   archived_at TEXT,
   archived_by TEXT
 );
