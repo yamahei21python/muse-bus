@@ -101,3 +101,27 @@ describe("collapsible regions (default closed)", () => {
     expect(html).not.toContain("channelCreateFold').open");
   });
 });
+
+describe("sidebar hide + feed load recovery", () => {
+  const html = renderAppHtml();
+
+  it("toggles the whole sidebar, default shown, persisted", () => {
+    expect(html).toContain('id="sidebarToggle"');
+    expect(html).toContain("body.sidebarHidden .sidebar { display: none; }");
+    expect(html).toContain("muse-bus-sidebar-hidden");
+    expect(html).not.toContain('<body class="sidebarHidden">');
+  });
+
+  it("shows pending count on the toggle badge", () => {
+    expect(html).toContain('id="sidebarPendingBadge"');
+    expect(html).toContain("badge.hidden = !pend.length");
+  });
+
+  it("starts polling before first load and retries tail loads", () => {
+    const boot = html.split("async function boot()")[1].split("function currentChannel")[0];
+    expect(boot.indexOf("setInterval(safetyPoll")).toBeLessThan(boot.indexOf("selectChannel(initial)"));
+    expect(html).toContain("attempt < 3");
+    expect(html).toContain("自動で再試行します");
+    expect(html).toContain("メッセージなし");
+  });
+});

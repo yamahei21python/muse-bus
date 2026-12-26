@@ -49,6 +49,12 @@ export function renderAppHtml(): string {
   .agentChip.paused { border-color: var(--warn); color: var(--warn); }
   #layout { display: flex; flex: 1; min-height: 0; }
   .sidebar { width: 260px; min-width: 220px; background: var(--panel); border-right: 1px solid var(--line); padding: 10px; overflow-y: auto; }
+  /* Whole channel sidebar can be hidden (like the Muse side-chat list);
+     the header toggle stays visible, with a pending-approval badge. */
+  body.sidebarHidden .sidebar { display: none; }
+  #sidebarToggle { position: relative; padding: 4px 10px; font-size: 15px; line-height: 1; }
+  #sidebarPendingBadge { position: absolute; top: -6px; right: -6px; background: var(--warn); color: #111;
+    border-radius: 8px; font-size: 10px; padding: 0 5px; font-weight: 700; }
   .sidebar h3 { font-size: 12px; color: var(--muted); margin: 12px 0 6px; text-transform: uppercase; letter-spacing: .05em; }
   .chanBtn { display: block; width: 100%; text-align: left; margin-bottom: 4px; padding: 6px 8px; }
   .chanBtn.active { background: #29405e; border-color: var(--accent); }
@@ -130,7 +136,7 @@ export function renderAppHtml(): string {
 <div id="dropOverlay">ここにドロップして添付</div>
 <div id="main" hidden>
   <header>
-    <div class="brand">muse-bus <span id="pauseBadge" class="badge"></span></div>
+    <div class="brand"><button id="sidebarToggle" title="チャンネル欄の表示/非表示" aria-label="チャンネル欄の表示/非表示">☰<span id="sidebarPendingBadge" hidden></span></button> muse-bus <span id="pauseBadge" class="badge"></span></div>
     <div class="controls">
       <button id="pauseBtn">停止</button>
       <button id="logoutBtn">logout</button>
@@ -309,16 +315,31 @@ export function renderAppHtml(): string {
     showLogin();
   };
 
+  function applySidebar(){
+    var hidden = false;
+    try { hidden = localStorage.getItem('muse-bus-sidebar-hidden') === '1'; } catch (e) {}
+    document.body.classList.toggle('sidebarHidden', hidden);
+  }
+  $('sidebarToggle').onclick = function(){
+    var hidden = !document.body.classList.contains('sidebarHidden');
+    document.body.classList.toggle('sidebarHidden', hidden);
+    try { localStorage.setItem('muse-bus-sidebar-hidden', hidden ? '1' : '0'); } catch (e) {}
+  };
+  applySidebar();
+
   async function boot(){
+    // Start polling before the first channel load: if that load fails, the
+    // safety poll must still be running to recover the feed instead of
+    // leaving a permanently blank pane.
+    setInterval(refreshStatus, 5000);
+    setInterval(safetyPoll, 10000);
     var ch = await api('/api/channels');
     state.channels = ch.channels || [];
     renderChannels();
     await refreshStatus();
     var hash = (location.hash || '').replace('#ch=', '');
     var initial = state.channels.some(function(c){ return c.id === hash; }) ? hash : (state.channels[0] ? state.channels[0].id : '');
-    if (initial) await selectChannel(initial);
-    setInterval(refreshStatus, 5000);
-    setInterval(safetyPoll, 10000);
+    if (initial) { try { await selectChannel(initial); } catch (e) {} }
   }
 
   function currentChannel(){
@@ -425,7 +446,23 @@ export function renderAppHtml(): string {
     var gen = state.loadGen;
     state.messages = [];
     state.lastSeq = 0;
-    var data = await api('/api/messages?channel=' + encodeURIComponent(ch) + '&tail=1&limit=150');
+    var data = null;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        data = await api('/api/messages?channel=' + encodeURIComponent(ch) + '&tail=1&limit=150');
+        break;
+      } catch (e) {
+        if (gen !== state.loadGen || ch !== state.current) return;
+        if (attempt === 2) {
+          // Never leave a silent black pane: say what happened; the safety
+          // poll keeps retrying in the background.
+          $('feed').innerHTML = '<div class="muted">読み込み失敗: ' + esc(e.message) + '（自動で再試行します）</div>';
+          return;
+        }
+        await new Promise(function(r){ setTimeout(r, 1000 * (attempt + 1)); });
+        if (gen !== state.loadGen || ch !== state.current) return;
+      }
+    }
     // A newer channel/thread selection superseded this load while it was in
     // flight; applying it would paint the old channel under the new title.
     if (gen !== state.loadGen || ch !== state.current) return;
@@ -512,6 +549,9 @@ export function renderAppHtml(): string {
         state.lastSeq = 0;
         (t.messages || []).forEach(upsertState);
         renderFeed();
+      } else if (!state.messages.length) {
+        // Feed never loaded (first load failed): reload the tail.
+        await loadTail(ch);
       } else {
         var d = await api('/api/messages?channel=' + encodeURIComponent(ch) + '&after_seq=' + state.lastSeq + '&limit=200');
         if (gen !== state.loadGen || ch !== state.current || state.threadRoot) return;
@@ -543,7 +583,9 @@ export function renderAppHtml(): string {
   function isNearBottom(){ var f = $('feed'); return (f.scrollHeight - f.scrollTop - f.clientHeight) < 120; }
   function scrollBottom(){ var f = $('feed'); f.scrollTop = f.scrollHeight; }
   function renderFeed(){
-    $('feed').innerHTML = state.messages.map(renderMessage).join('');
+    $('feed').innerHTML = state.messages.length
+      ? state.messages.map(renderMessage).join('')
+      : '<div class="muted">メッセージなし</div>';
   }
   // LINE-style read receipts: an agent has read a message when its channel
   // cursor (last_read_seq from /api/status) reached the message seq, or it
@@ -806,6 +848,10 @@ export function renderAppHtml(): string {
   function renderPending(){
     var pend = state.pending || [];
     $('pendingCount').textContent = String(pend.length);
+    // Keep pending approvals visible on the sidebar toggle while hidden.
+    var badge = $('sidebarPendingBadge');
+    badge.textContent = String(pend.length);
+    badge.hidden = !pend.length;
     if (!pend.length) { $('pendingList').innerHTML = '<div class="muted">なし</div>'; return; }
     $('pendingList').innerHTML = pend.map(function(p){
       return '<div class="pendingCard">' +
