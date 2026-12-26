@@ -89,6 +89,19 @@ async function main() {
   const health = await call('GET', '/health');
   check('health', health.status === 200 && health.json && health.json.ok === true, health);
 
+  // --- web UI: Enter-to-send composer + read receipts markup ---
+  const appRes = await fetch(base + '/app');
+  const appHtml = await appRes.text();
+  check('app serves 200 html', appRes.status === 200 && appHtml.includes('muse-bus'), { status: appRes.status });
+  check(
+    'composer is Enter to send, Shift+Enter newline, IME-safe',
+    appHtml.includes('Enter で送信、Shift+Enter で改行') &&
+      appHtml.includes('compositionstart') &&
+      appHtml.includes('isComposing') &&
+      appHtml.includes('keyCode === 229'),
+  );
+  check('read receipt UI present', appHtml.includes('既読') && appHtml.includes('未読') && appHtml.includes('renderReads'));
+
   // --- owner login (cookie) ---
   const badLogin = await call('POST', '/api/owner/login', { body: { token: 'wrong-token' } });
   check('owner login rejects wrong token', badLogin.status === 401);
@@ -179,6 +192,16 @@ async function main() {
     'cursor advance clears unread',
     sigOpp1.status === 200 && sigOpp1.json.channels.find((c) => c.channel_id === channelId).unread === 0,
     sigOpp1.json,
+  );
+  // owner status carries all agent cursors for read receipts
+  const statusCursors = await call('GET', '/api/status', { token: ownerToken });
+  const oppoCursor = ((statusCursors.json && statusCursors.json.cursors) || []).find(
+    (c) => c.agent_id === 'muse-oppo' && c.channel_id === channelId,
+  );
+  check(
+    'owner status exposes agent cursors for read receipts',
+    statusCursors.status === 200 && !!oppoCursor && oppoCursor.last_seq >= m1.json.message.seq,
+    statusCursors.json && statusCursors.json.cursors,
   );
   const cursorBack = await call('POST', '/api/cursors', { token: OPPO, body: { channel_id: channelId, last_seq: 0 } });
   const sigOpp2 = await call('GET', '/api/signal', { token: OPPO });

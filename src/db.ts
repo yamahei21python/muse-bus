@@ -393,6 +393,15 @@ export async function getCursors(db: D1Database, agentId: string): Promise<Curso
   return res.results;
 }
 
+// Owner read-receipt view: every agent's cursor, so the UI can show who has
+// read up to which seq per channel. Owner-only route exposes this.
+export async function listAllCursors(db: D1Database): Promise<CursorRow[]> {
+  const res = await db
+    .prepare('SELECT * FROM cursors ORDER BY agent_id ASC, channel_id ASC')
+    .all<CursorRow>();
+  return res.results;
+}
+
 export async function getCursor(db: D1Database, agentId: string, channelId: string): Promise<CursorRow | null> {
   return db
     .prepare('SELECT * FROM cursors WHERE agent_id = ? AND channel_id = ?')

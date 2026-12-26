@@ -76,6 +76,12 @@ export function renderAppHtml(): string {
   .ack-working { border-color: var(--ok); color: var(--ok); }
   .ack-cant { border-color: var(--bad); color: var(--bad); }
   .ack-no_reply { color: var(--muted); }
+  .reads { margin: 5px 0; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 11px; }
+  .reads .rlabel { color: var(--muted); }
+  .reads .rlabel.all { color: var(--ok); }
+  .read { padding: 1px 7px; border-radius: 8px; border: 1px solid var(--line); }
+  .read.yes { border-color: #24563e; color: var(--ok); }
+  .read.no { color: var(--muted); border-style: dashed; }
   .mact { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
   #composer { border-top: 1px solid var(--line); background: var(--panel); padding: 8px 12px; }
   .crow { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; align-items: center; }
@@ -137,7 +143,7 @@ export function renderAppHtml(): string {
           <span id="threadCtx" class="threadCtx"></span>
         </div>
         <div class="crow2">
-          <textarea id="cBody" rows="2" placeholder="本文 (Ctrl/Cmd+Enter で送信)"></textarea>
+          <textarea id="cBody" rows="2" placeholder="本文 (Enter で送信、Shift+Enter で改行)"></textarea>
           <button type="submit">送信</button>
         </div>
       </form>
@@ -146,7 +152,7 @@ export function renderAppHtml(): string {
 </div>
 <script>
 (function(){
-  var state = { channels: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [] };
+  var state = { channels: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '' };
   function $(id){ return document.getElementById(id); }
   function esc(s){
     return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function(c){
@@ -336,6 +342,27 @@ export function renderAppHtml(): string {
   function renderFeed(){
     $('feed').innerHTML = state.messages.map(renderMessage).join('');
   }
+  // LINE-style read receipts: an agent has read a message when its channel
+  // cursor (last_read_seq from /api/status) reached the message seq, or it
+  // acked the message. Sender is excluded.
+  function renderReads(m){
+    var agents = ((state.status && state.status.agents) || []).filter(function(a){
+      return a.role === 'muse' && !a.revoked_at && a.id !== m.sender_id;
+    });
+    if (!agents.length) return '';
+    var acked = {};
+    (m.acks || []).forEach(function(a){ acked[a.agent_id] = true; });
+    var readCount = 0;
+    var chips = agents.map(function(a){
+      var cur = (state.cursors[a.id] || {})[m.channel_id];
+      var read = acked[a.id] || (typeof cur === 'number' && cur >= m.seq);
+      if (read) readCount++;
+      return '<span class="read ' + (read ? 'yes' : 'no') + '">' + esc(a.id) + (read ? ' 既読' : ' 未読') + '</span>';
+    }).join(' ');
+    var all = readCount === agents.length;
+    var label = all ? '全員既読' : ('既読 ' + readCount + '/' + agents.length);
+    return '<div class="reads"><span class="rlabel' + (all ? ' all' : '') + '">' + label + '</span>' + chips + '</div>';
+  }
   function renderMessage(m){
     var h = '<div class="msg t-' + esc(m.type) + '" data-msg-id="' + esc(m.id) + '">';
     h += '<div class="mhead"><span class="seq">#' + m.seq + '</span><span class="badge">' + esc(m.type) + '</span>';
@@ -375,6 +402,7 @@ export function renderAppHtml(): string {
         return '<span class="ack ack-' + esc(a.state) + '">' + esc(a.agent_id) + ': ' + esc(a.state) + (a.note ? ' — ' + esc(a.note) : '') + '</span>';
       }).join(' ') + '</div>';
     }
+    h += renderReads(m);
     h += '<div class="mact">';
     h += '<button data-action="reply" data-root="' + esc(m.thread_id || m.id) + '">返信</button> ';
     h += '<button data-action="thread" data-root="' + esc(m.thread_id || m.id) + '">スレッド表示</button> ';
@@ -465,6 +493,23 @@ export function renderAppHtml(): string {
     try {
       var st = await api('/api/status');
       state.status = st;
+      var cursors = {};
+      (st.cursors || []).forEach(function(c){
+        if (!cursors[c.agent_id]) cursors[c.agent_id] = {};
+        cursors[c.agent_id][c.channel_id] = c.last_seq;
+      });
+      state.cursors = cursors;
+      var sig = JSON.stringify(cursors);
+      if (sig !== state.readSig) {
+        state.readSig = sig;
+        if (state.messages.length) {
+          var f = $('feed');
+          var near = isNearBottom();
+          var top = f.scrollTop;
+          renderFeed();
+          f.scrollTop = near ? f.scrollHeight : top;
+        }
+      }
       state.paused = !!st.paused;
       state.pending = st.pending_approvals || [];
       renderPause();
@@ -571,8 +616,16 @@ export function renderAppHtml(): string {
     } catch (e) { window.alert(e.message); }
   }
   $('composer').addEventListener('submit', function(ev){ ev.preventDefault(); sendMessage(); });
+  // Enter sends, Shift+Enter inserts a newline. Never send while an IME
+  // composition is in progress (conversion-confirm Enter must not submit).
+  var composing = false;
+  $('cBody').addEventListener('compositionstart', function(){ composing = true; });
+  $('cBody').addEventListener('compositionend', function(){ composing = false; });
   $('cBody').addEventListener('keydown', function(ev){
-    if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); sendMessage(); }
+    if (ev.key !== 'Enter' || ev.shiftKey) return;
+    if (composing || ev.isComposing || ev.keyCode === 229) return;
+    ev.preventDefault();
+    sendMessage();
   });
 
   async function init(){

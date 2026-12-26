@@ -477,11 +477,15 @@ async function ownerStatusRoute(env: Env): Promise<Response> {
      ORDER BY seq DESC LIMIT 20`,
   ).all();
 
+  // Read receipts for the owner UI: per-agent channel cursors (last_read_seq).
+  const cursors = await db.listAllCursors(env.DB);
+
   return json({
     ok: true,
     paused,
     now: new Date(nowMs).toISOString(),
     agents: agentViews,
+    cursors,
     pending_approvals: pending.results,
     counts: { pending_approvals: pending.results.length },
   });
