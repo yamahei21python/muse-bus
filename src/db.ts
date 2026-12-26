@@ -463,25 +463,44 @@ export async function countAgentTurnsSinceOwner(db: D1Database, threadRoot: stri
 
 // --- acks ---
 
+// D1 caps bound parameters at 100 per statement; a tail=1&limit=150 feed
+// load binds one placeholder per message id and 500s past 100 messages.
+// Chunk every IN (...) lookup well under the cap.
+const IN_CHUNK = 50;
+
+function chunks<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
 export async function getMessagesByIds(db: D1Database, ids: string[]): Promise<MessageRow[]> {
   if (ids.length === 0) return [];
   const unique = [...new Set(ids)];
-  const placeholders = unique.map(() => '?').join(',');
-  const res = await db
-    .prepare(`SELECT * FROM messages WHERE id IN (${placeholders})`)
-    .bind(...unique)
-    .all<MessageRow>();
-  return res.results;
+  const rows: MessageRow[] = [];
+  for (const part of chunks(unique, IN_CHUNK)) {
+    const placeholders = part.map(() => '?').join(',');
+    const res = await db
+      .prepare(`SELECT * FROM messages WHERE id IN (${placeholders})`)
+      .bind(...part)
+      .all<MessageRow>();
+    rows.push(...res.results);
+  }
+  return rows;
 }
 
 export async function getAcksForMessages(db: D1Database, messageIds: string[]): Promise<AckRow[]> {
   if (messageIds.length === 0) return [];
-  const placeholders = messageIds.map(() => '?').join(',');
-  const res = await db
-    .prepare(`SELECT * FROM acks WHERE message_id IN (${placeholders}) ORDER BY message_id ASC, agent_id ASC`)
-    .bind(...messageIds)
-    .all<AckRow>();
-  return res.results;
+  const rows: AckRow[] = [];
+  for (const part of chunks(messageIds, IN_CHUNK)) {
+    const placeholders = part.map(() => '?').join(',');
+    const res = await db
+      .prepare(`SELECT * FROM acks WHERE message_id IN (${placeholders}) ORDER BY message_id ASC, agent_id ASC`)
+      .bind(...part)
+      .all<AckRow>();
+    rows.push(...res.results);
+  }
+  return rows;
 }
 
 export async function listAcks(db: D1Database, messageId: string): Promise<AckRow[]> {
