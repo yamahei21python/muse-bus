@@ -195,8 +195,25 @@ export function serializeChannel(row: ChannelRow, members: string[] = []) {
     access: row.access ?? 'open',
     created_by: row.created_by ?? null,
     created_at: row.created_at,
+    archived_at: row.archived_at ?? null,
+    archived_by: row.archived_by ?? null,
     members,
   };
+}
+
+// Archive / unarchive toggle. The WHERE guard makes retries idempotent:
+// archiving an already-archived channel (or unarchiving an active one)
+// changes nothing and returns false, keeping the original archived_at/by.
+export async function setChannelArchived(
+  db: D1Database,
+  input: { channelId: string; archivedAt: string | null; archivedBy: string | null },
+): Promise<boolean> {
+  const guard = input.archivedAt ? 'archived_at IS NULL' : 'archived_at IS NOT NULL';
+  const res = await db
+    .prepare(`UPDATE channels SET archived_at = ?, archived_by = ? WHERE id = ? AND ${guard}`)
+    .bind(input.archivedAt, input.archivedBy, input.channelId)
+    .run();
+  return Number(res.meta?.changes ?? 0) > 0;
 }
 
 // --- channel membership (invite-only channels) ---
@@ -249,6 +266,11 @@ export async function removeChannelMember(db: D1Database, channelId: string, age
 // (general/decisions always count as open) or the agent is a member.
 export const CHANNEL_VISIBLE_SQL = `(c.id IN ('general', 'decisions') OR COALESCE(c.access, 'open') = 'open'
   OR EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.agent_id = ?))`;
+
+// Archived channels are read-only history: they never wake agents, so every
+// unread / signal / events / search query joins channels as `c` and adds
+// this fragment. Plain reads (GET messages, export) do not.
+export const CHANNEL_ACTIVE_SQL = `c.archived_at IS NULL`;
 
 // --- settings ---
 
@@ -393,6 +415,23 @@ export async function listMessages(db: D1Database, opts: ListMessagesOpts): Prom
   return res.results;
 }
 
+// Export reads the whole channel in seq order, tombstones included (their
+// body is already wiped; deleted_at marks them). Callers page with
+// afterSeq = last seq seen until a short page comes back.
+export async function listChannelMessagesForExport(
+  db: D1Database,
+  channelId: string,
+  afterSeq: number,
+  limit: number,
+): Promise<MessageRow[]> {
+  const capped = Math.max(1, Math.min(500, limit));
+  const res = await db
+    .prepare('SELECT * FROM messages WHERE channel_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?')
+    .bind(channelId, afterSeq, capped)
+    .all<MessageRow>();
+  return res.results;
+}
+
 export async function listUnreadMessages(
   db: D1Database,
   agentId: string,
@@ -409,7 +448,7 @@ export async function listUnreadMessages(
        JOIN channels c ON c.id = m.channel_id
        LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = m.channel_id
        WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)
-         AND ${CHANNEL_VISIBLE_SQL} ${extra}
+         AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL} ${extra}
        ORDER BY m.seq ASC LIMIT ?`,
     )
     .bind(binds[0], binds[1], agentId, ...binds.slice(2))
@@ -724,7 +763,7 @@ export async function getUnreadEvents(
        JOIN channels c ON c.id = m.channel_id
        LEFT JOIN event_cursors ec ON ec.agent_id = e.agent_id
        WHERE e.agent_id = ? AND e.seq > COALESCE(ec.last_seq, 0)
-         AND ${CHANNEL_VISIBLE_SQL}
+         AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}
        ORDER BY e.seq ASC LIMIT ?`,
     )
     .bind(agentId, agentId, capped)
@@ -791,7 +830,7 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
        FROM channels c
        LEFT JOIN messages m ON m.channel_id = c.id
        LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = c.id
-       WHERE ${CHANNEL_VISIBLE_SQL}
+       WHERE ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}
        GROUP BY c.id ORDER BY c.id ASC`,
     )
     .bind(agentId, agentId, agentId, agentId)
@@ -804,7 +843,7 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
        JOIN channels c ON c.id = m.channel_id
        LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = m.channel_id
        WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)
-         AND ${CHANNEL_VISIBLE_SQL}`,
+         AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}`,
     )
     .bind(agentId, agentId, agentId)
     .first<{ unread: number; highest_priority: number | null }>();
@@ -817,7 +856,7 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
        WHERE m.assignee_id = ? AND m.deleted_at IS NULL AND m.sender_id != ?
          AND m.type IN ('task', 'notify', 'approval_request')
          AND a.message_id IS NULL
-         AND ${CHANNEL_VISIBLE_SQL}
+         AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}
        ORDER BY m.seq ASC LIMIT 100`,
     )
     .bind(agentId, agentId, agentId, agentId)
@@ -829,7 +868,7 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
        JOIN channels c ON c.id = m.channel_id
        WHERE m.assignee_id = ? AND m.type = 'task' AND m.deleted_at IS NULL
          AND COALESCE(m.task_status, 'todo') != 'done'
-         AND ${CHANNEL_VISIBLE_SQL}`,
+         AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}`,
     )
     .bind(agentId, agentId)
     .first<{ n: number }>();
@@ -841,7 +880,7 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
        JOIN channels c ON c.id = m.channel_id
        LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = m.channel_id
        WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)
-         AND ${CHANNEL_VISIBLE_SQL}
+         AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}
        ORDER BY m.priority DESC, m.seq ASC LIMIT 20`,
     )
     .bind(agentId, agentId, agentId)
@@ -854,7 +893,7 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
        JOIN channels c ON c.id = m.channel_id
        LEFT JOIN event_cursors ec ON ec.agent_id = e.agent_id
        WHERE e.agent_id = ? AND e.seq > COALESCE(ec.last_seq, 0)
-         AND ${CHANNEL_VISIBLE_SQL}`,
+         AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}`,
     )
     .bind(agentId, agentId)
     .first<{ n: number }>();
@@ -866,7 +905,7 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
        JOIN channels c ON c.id = m.channel_id
        LEFT JOIN event_cursors ec ON ec.agent_id = e.agent_id
        WHERE e.agent_id = ? AND e.seq > COALESCE(ec.last_seq, 0)
-         AND ${CHANNEL_VISIBLE_SQL}
+         AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}
        ORDER BY e.seq ASC LIMIT 20`,
     )
     .bind(agentId, agentId)
@@ -904,7 +943,7 @@ export async function searchMessages(
   visibleToAgentId: string | null = null,
 ): Promise<Array<MessageRow & { snippet: string }>> {
   const capped = Math.max(1, Math.min(100, limit));
-  const where: string[] = ['messages_fts MATCH ?', 'm.deleted_at IS NULL'];
+  const where: string[] = ['messages_fts MATCH ?', 'm.deleted_at IS NULL', CHANNEL_ACTIVE_SQL];
   const binds: unknown[] = [ftsQuery];
   if (channelId) {
     where.push('m.channel_id = ?');

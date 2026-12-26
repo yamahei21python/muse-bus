@@ -20,7 +20,11 @@ CREATE TABLE IF NOT EXISTS channels (
   -- 'invite': only channel_members (plus owner) can read, post or wake.
   access TEXT NOT NULL DEFAULT 'open' CHECK (access IN ('open', 'invite')),
   created_by TEXT,
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  -- NULL = active. Archived channels stay readable/exportable but reject
+  -- writes and never wake agents (signal / search / unread exclude them).
+  archived_at TEXT,
+  archived_by TEXT
 );
 
 CREATE TABLE IF NOT EXISTS channel_members (
