@@ -73,3 +73,31 @@ describe("composer P1 (multi-attachment discuss)", () => {
     expect(html).toContain('class="mattach"');
   });
 });
+
+describe("collapsible regions (default closed)", () => {
+  const html = renderAppHtml();
+
+  it("folds the channel-create form, closed by default, pending stays out", () => {
+    expect(html).toContain('<details id="channelCreateFold" class="fold">');
+    expect(html).not.toContain('<details id="channelCreateFold" class="fold" open');
+    const fold = html.split('id="channelCreateFold"')[1].split("</details>")[0];
+    expect(fold).toContain('id="channelCreate"');
+    expect(fold).toContain('id="ccAccess"');
+    expect(fold).not.toContain('id="pendingCount"');
+  });
+
+  it("folds agent status, closed by default, summary keeps abnormal state", () => {
+    expect(html).toContain('<details id="agentStatusFold" class="fold agentFold">');
+    expect(html).not.toContain('<details id="agentStatusFold" class="fold agentFold" open');
+    expect(html).toContain('id="agentStatusSummary"');
+    expect(html).toContain("aliveCount");
+    expect(html).toContain("無言死 ' + deadCount");
+  });
+
+  it("uses ▷/▽ markers and persists no open state", () => {
+    expect(html).toContain("content: '▷ '");
+    expect(html).toContain("details.fold[open] > summary::before { content: '▽ '");
+    expect(html).not.toContain("agentStatusFold').open");
+    expect(html).not.toContain("channelCreateFold').open");
+  });
+});

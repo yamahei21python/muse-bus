@@ -31,7 +31,17 @@ export function renderAppHtml(): string {
   header { display: flex; justify-content: space-between; align-items: center; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
   .brand { font-weight: 700; font-size: 16px; display: flex; gap: 10px; align-items: center; }
   .controls { display: flex; gap: 8px; }
-  .agentStatus { display: flex; gap: 8px; flex-wrap: wrap; padding: 6px 14px; background: #12151b; border-bottom: 1px solid var(--line); font-size: 12px; }
+  .agentStatus { display: flex; gap: 8px; flex-wrap: wrap; padding: 6px 14px; font-size: 12px; }
+  /* Collapsible regions (channel-create form, agent status): closed by
+     default on every load; no persisted open state. */
+  details.fold > summary { cursor: pointer; list-style: none; user-select: none; }
+  details.fold > summary::-webkit-details-marker { display: none; }
+  details.fold > summary::before { content: '▷ '; }
+  details.fold[open] > summary::before { content: '▽ '; }
+  .agentFold { background: #12151b; border-bottom: 1px solid var(--line); }
+  .agentFold > summary { padding: 4px 14px; font-size: 12px; color: var(--muted); }
+  .agentFold > summary .warn { color: var(--bad); }
+  .sidebar details.fold > summary { font-size: 12px; color: var(--muted); margin: 12px 0 6px; text-transform: uppercase; letter-spacing: .05em; }
   .agentChip { padding: 3px 9px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); }
   .agentChip.alive { border-color: #24563e; }
   .agentChip.dead { border-color: var(--bad); color: #ffd0d0; background: #3a1c1c; }
@@ -126,13 +136,17 @@ export function renderAppHtml(): string {
       <button id="logoutBtn">logout</button>
     </div>
   </header>
-  <section id="agentStatus" class="agentStatus"></section>
+  <details id="agentStatusFold" class="fold agentFold">
+    <summary>agentステータス <span id="agentStatusSummary"></span></summary>
+    <section id="agentStatus" class="agentStatus"></section>
+  </details>
   <div id="layout">
     <aside class="sidebar">
       <h3>チャンネル</h3>
       <div id="channels"></div>
       <div id="memberPanel"></div>
-      <h3>チャンネル作成</h3>
+      <details id="channelCreateFold" class="fold">
+      <summary>チャンネル作成</summary>
       <form id="channelCreate">
         <input id="ccId" placeholder="id (a-z0-9_-)" style="width:100%;margin-bottom:4px">
         <input id="ccTopic" placeholder="topic (任意)" style="width:100%;margin-bottom:4px">
@@ -143,6 +157,7 @@ export function renderAppHtml(): string {
         <div id="ccMembers" class="muted"></div>
         <button type="submit" style="margin-top:4px">作成</button>
       </form>
+      </details>
       <h3>承認待ち <span id="pendingCount" class="badge">0</span></h3>
       <div id="pendingList"></div>
     </aside>
@@ -745,6 +760,7 @@ export function renderAppHtml(): string {
   function renderAgents(st){
     var agents = (st.agents || []).filter(function(a){ return a.role === 'muse'; });
     var html = '';
+    var aliveCount = 0, deadCount = 0;
     if (st.paused) html += '<span class="agentChip paused">停止スイッチ ON: agent の送信と起床を停止中</span>';
     if (!agents.length) html += '<span class="muted">agent 未登録（POST /api/setup で作成）</span>';
     agents.forEach(function(a){
@@ -756,9 +772,11 @@ export function renderAppHtml(): string {
         info = '最終成功 ' + fmtDateTime(s.last_success_at);
         if (a.silent && a.silent.silent) {
           cls += ' dead';
+          deadCount++;
           info += ' / 無言死: ' + Math.round((a.silent.overdue_ms || 0) / 1000) + 's 超過 (猶予 ' + Math.round((a.silent.grace_ms || 0) / 1000) + 's)';
         } else {
           cls += ' alive';
+          aliveCount++;
           info += ' / alive';
         }
         // Weekly remaining right of alive (reported by the hook, no model cost).
@@ -777,6 +795,13 @@ export function renderAppHtml(): string {
       html += '<span class="' + cls + '" style="border-left:4px solid ' + senderColor(a.id) + '"><b style="color:' + senderColor(a.id) + '">' + esc(displayName(a.id, a.name)) + '</b>' + (a.revoked_at ? ' (revoked)' : '') + ' — ' + esc(info) + '</span>';
     });
     $('agentStatus').innerHTML = html;
+    // Heading stays visible while folded: keep alive/dead/paused there so
+    // an abnormal state is never hidden by the collapse.
+    var sum = agents.length ? ('alive ' + aliveCount + '/' + agents.length) : '未登録';
+    if (deadCount) sum += ' ・無言死 ' + deadCount;
+    if (st.paused) sum += ' ・停止中';
+    $('agentStatusSummary').innerHTML = (deadCount || st.paused)
+      ? '<span class="warn">' + esc(sum) + '</span>' : esc(sum);
   }
   function renderPending(){
     var pend = state.pending || [];
