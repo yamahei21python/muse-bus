@@ -81,6 +81,8 @@ export interface MessageRow {
   routing_mode?: 'single' | 'none' | 'broadcast' | string | null;
   routing_target?: string | null;
   routing_escalate_at?: string | null;
+  // Joined from routing_decisions on read paths (list/get); not a column.
+  routing_fallback_reason?: string | null;
   gate_status?: 'open' | 'cleared' | string | null;
   gate_reason?: string | null;
   gate_decision_id?: string | null;
