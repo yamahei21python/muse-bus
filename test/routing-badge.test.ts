@@ -42,6 +42,7 @@ describe('routing badge (who was routed)', () => {
     expect(html).toContain('.badge.routing-broadcast');
     expect(html).toContain('.badge.routing-none');
     expect(html).toContain('fallback_reason');
+    expect(html).toContain('宛先=送信者');
   });
 
   it('serializeMessage exposes routing for single/broadcast/none', () => {

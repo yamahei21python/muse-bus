@@ -128,11 +128,91 @@ export function computeRoutingOutcome(
   return { choice, margin, fallback: false, fallback_reason: null };
 }
 
-// Which messages get shadow-judged: owner posts (any type) and tasks.
-// Agent chatter is not routed, and approval requests stay owner-only.
+// Which messages get Gemini/server live-judged: owner posts (any type) and
+// tasks (including agent-created tasks with an explicit assignee).
+// Agent discuss replies/new posts use the deterministic reply policy below
+// (decideAgentDiscussRouting), not Gemini. Approval/decision stay owner-only.
 export function isRoutingTarget(msg: { sender_id: string; type: string }): boolean {
   if (msg.type === 'approval_request' || msg.type === 'decision') return false;
   return msg.sender_id === 'owner' || msg.type === 'task';
+}
+
+// Phase F: deterministic routing for agent-authored discuss messages.
+// - explicit assignee (field, authoritative) -> single target (except owner/self)
+// - reply_policy=required -> broadcast (wake everyone, opt-in)
+// - reply in a thread -> inherit thread root's single target; broadcast/none/
+//   legacy root -> nobody (none)
+// - new agent discuss default -> nobody (none)
+// Escalation is armed only for explicit nominations (not inherited replies:
+// the sender is normally the original target and cannot ack its own message).
+export interface AgentDiscussRootRouting {
+  routing_mode?: string | null;
+  routing_target?: string | null;
+}
+
+export interface AgentDiscussRoutingDecision {
+  routing_mode: LiveRoutingMode;
+  routing_target: string | null;
+  escalate: boolean;
+  reason:
+    | 'routing_disabled'
+    | 'assignee_owner'
+    | 'explicit_assignee'
+    | 'explicit_assignee_self'
+    | 'reply_policy_required'
+    | 'thread_inherit'
+    | 'root_broadcast'
+    | 'root_none'
+    | 'root_unrouted'
+    | 'agent_discuss_default';
+}
+
+export function decideAgentDiscussRouting(input: {
+  senderId: string;
+  type: string;
+  assigneeId: string | null;
+  replyPolicy: string | null;
+  threadRoot: string | null;
+  rootRouting: AgentDiscussRootRouting | null;
+  routingEnabled: boolean;
+}): AgentDiscussRoutingDecision | null {
+  if (input.type !== 'discuss' || input.senderId === 'owner') return null;
+  if (!input.routingEnabled) {
+    return { routing_mode: 'broadcast', routing_target: null, escalate: false, reason: 'routing_disabled' };
+  }
+  if (input.assigneeId === 'owner') {
+    return { routing_mode: 'none', routing_target: null, escalate: false, reason: 'assignee_owner' };
+  }
+  if (input.assigneeId) {
+    if (input.assigneeId === input.senderId) {
+      return {
+        routing_mode: 'single',
+        routing_target: input.assigneeId,
+        escalate: false,
+        reason: 'explicit_assignee_self',
+      };
+    }
+    return {
+      routing_mode: 'single',
+      routing_target: input.assigneeId,
+      escalate: true,
+      reason: 'explicit_assignee',
+    };
+  }
+  if (input.replyPolicy === 'required') {
+    return { routing_mode: 'broadcast', routing_target: null, escalate: false, reason: 'reply_policy_required' };
+  }
+  if (input.threadRoot) {
+    const rootMode = input.rootRouting?.routing_mode ?? null;
+    const rootTarget = input.rootRouting?.routing_target ?? null;
+    if (rootMode === 'single' && rootTarget) {
+      return { routing_mode: 'single', routing_target: rootTarget, escalate: false, reason: 'thread_inherit' };
+    }
+    const reason =
+      rootMode === 'broadcast' ? 'root_broadcast' : rootMode === 'none' ? 'root_none' : 'root_unrouted';
+    return { routing_mode: 'none', routing_target: null, escalate: false, reason };
+  }
+  return { routing_mode: 'none', routing_target: null, escalate: false, reason: 'agent_discuss_default' };
 }
 
 export interface RoutingStatsRow {
