@@ -39,12 +39,20 @@ describe('composer pill redesign (Muse-like input)', () => {
     expect(pill).not.toContain('id="charCount"');
   });
 
-  it('moves language select / voice status / char count outside the pill into a wrapping meta row', () => {
-    expect(html).toContain('id="composerMeta" class="composerMeta"');
-    const meta = html.split('id="composerMeta"')[1].split('</div>')[0];
-    expect(meta).toContain('id="voiceStatus"');
-    expect(meta).toContain('id="voiceLang"');
-    expect(meta).toContain('id="charCount"');
+  it('hides the old meta row; no language select / auto-post checkbox; status is transient & hidden idle', () => {
+    expect(html).not.toContain('id="composerMeta"');
+    expect(html).not.toContain('class="composerMeta"');
+    expect(html).not.toContain('id="voiceLang"');
+    expect(html).not.toContain('en-US');
+    expect(html).not.toContain('English');
+    expect(html).not.toContain('id="voiceAutoSend"');
+    expect(html).not.toContain('class="voiceAuto"');
+    // 音声状態ラベルは必要なときだけ出す（待機中は hidden）
+    expect(html).toContain('<span id="voiceStatus" class="voiceStatus" hidden></span>');
+    expect(html).not.toContain('音声入力: 待機中');
+    // 文字数は非表示（hidden 要素は残置）
+    expect(html).toContain('<span id="charCount" hidden>0字</span>');
+    expect(html).not.toContain('.composerMeta');
     expect(html).toContain('id="voiceInterim"');
     expect(html).toContain('<details id="cDetails">');
   });
@@ -146,7 +154,9 @@ describe('composer pill redesign (Muse-like input)', () => {
       script.indexOf('// --- voice input (Web Speech API) START ---'),
       script.indexOf('// --- voice input (Web Speech API) END ---'),
     );
-    expect(html).toContain('id="voiceAutoSend" checked');
+    expect(html).not.toContain('id="voiceAutoSend"');
+    expect(script).toContain("rec.lang = 'ja-JP'");
+    expect(voiceCode).toMatch(/function voiceAutoSendEnabled\(\)\{\s*return true;\s*\}/);
     expect(voiceCode).toContain('scheduleVoiceAutoSend()');
     expect(voiceCode).toContain("if (typeof sendMessage === 'function') sendMessage();");
     expect(voiceCode).not.toContain('api(');

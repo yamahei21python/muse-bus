@@ -948,16 +948,17 @@ async function main() {
     appE.status === 200 && appEText.includes('id="needsPane"') && appEText.includes('id="needsList"') &&
       appEText.includes('id="waitingList"') && appEText.includes('id="notifyBtn"') &&
       appEText.includes('通知不可（未設定）') && appEText.includes('channelStateBanner') && appEText.includes('cs-needs-decision'), null);
-  check('UI: voice input mic button / status / interim / Web Speech markers served',
-    appE.status === 200 && appEText.includes('id="voiceBtn"') && appEText.includes('id="voiceStatus"') &&
-      appEText.includes('id="voiceInterim"') && appEText.includes('id="voiceLang"') &&
-      appEText.includes('webkitSpeechRecognition') && appEText.includes('音声入力: 非対応ブラウザ') &&
-      appEText.includes('音声入力: マイク権限が拒否されています'), null);
-  check('UI: pill composer markers (+ left / growing textarea / mic / send arrow / meta outside)',
+  check('UI: voice input mic button / transient status / ja-JP fixed / no meta row served',
+    appE.status === 200 && appEText.includes('id="voiceBtn"') && appEText.includes('id="voiceStatus" class="voiceStatus" hidden') &&
+      appEText.includes('id="voiceInterim"') && !appEText.includes('id="voiceLang"') && !appEText.includes('id="voiceAutoSend"') &&
+      !appEText.includes('en-US') && !appEText.includes('English') && !appEText.includes('id="composerMeta"') &&
+      appEText.includes("rec.lang = 'ja-JP'") && appEText.includes('webkitSpeechRecognition') &&
+      appEText.includes('音声入力: 非対応ブラウザ') && appEText.includes('音声入力: マイク権限が拒否されています'), null);
+  check('UI: pill composer markers (+ left / growing textarea / mic / send arrow / hidden charCount)',
     appE.status === 200 && appEText.includes('id="composerPill" class="composerPill"') &&
       appEText.includes('id="attachBtn" class="pillIcon"') && appEText.includes('id="voiceBtn" class="pillIcon"') &&
       appEText.includes('id="sendBtn" class="pillIcon sendIcon"') && appEText.includes('aria-label="送信" hidden><svg') &&
-      appEText.includes('id="composerMeta" class="composerMeta"') && appEText.includes('.composerPill {') &&
+      appEText.includes('<span id="charCount" hidden>') && appEText.includes('.composerPill {') &&
       appEText.includes('#voiceBtn.listening') && appEText.includes('@keyframes voicePulse') &&
       appEText.includes('.pillIcon { width: 44px; height: 44px;'), null);
   const pushPk = await call('GET', '/api/push/public-key', { token: ownerToken });

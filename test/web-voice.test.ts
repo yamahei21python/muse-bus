@@ -61,11 +61,9 @@ function makeElement(id: string) {
 
 function makeHarness(opts: { speech?: boolean; secure?: boolean; permission?: string } = {}) {
   const els: Record<string, any> = {};
-  for (const id of ['voiceBtn', 'voiceLang', 'voiceStatus', 'voiceInterim', 'cBody', 'voiceAutoSend']) {
+  for (const id of ['voiceBtn', 'voiceStatus', 'voiceInterim', 'cBody']) {
     els[id] = makeElement(id);
   }
-  els.voiceLang.value = 'ja-JP';
-  els.voiceAutoSend.checked = true;
   const state: any = { current: 'general', sending: false };
   const win: any = { isSecureContext: opts.secure !== false };
   class FakeSR {
@@ -111,7 +109,7 @@ function makeHarness(opts: { speech?: boolean; secure?: boolean; permission?: st
     'navigator',
     'sendMessage',
     'pendingFiles',
-    `${voiceCode}\nreturn { initVoiceInput, voiceButtonClick, startVoiceRecognition, stopVoiceRecognition, abortVoiceRecognition, appendVoiceText, renderVoiceButton, setVoiceStatus, setVoiceInterim, scheduleVoiceAutoSend, cancelVoiceAutoSend, getVoice: function(){ return voice; } };`,
+    `${voiceCode}\nreturn { initVoiceInput, voiceButtonClick, startVoiceRecognition, stopVoiceRecognition, abortVoiceRecognition, appendVoiceText, renderVoiceButton, setVoiceStatus, setVoiceInterim, scheduleVoiceAutoSend, cancelVoiceAutoSend, voiceAutoSendEnabled, getVoice: function(){ return voice; } };`,
   );
   const api = factory(
     (id: string) => els[id],
@@ -120,7 +118,9 @@ function makeHarness(opts: { speech?: boolean; secure?: boolean; permission?: st
     FakeEvent,
     win,
     navigatorFake,
-    () => { sendCount++; },
+    () => {
+      sendCount++;
+    },
     [],
   );
   return { els, state, api, FakeSR, win, getSendCount: () => sendCount };
@@ -133,16 +133,26 @@ function resultItem(transcript: string, isFinal: boolean): any {
 }
 
 describe('voice input: HTML markers and constraints', () => {
-  it('embeds mic button, language select, status label, interim display and CSS color+label classes', () => {
+  it('embeds mic button, hidden status label, interim display; no language select / meta row', () => {
     expect(html).toContain('id="voiceBtn"');
-    expect(html).toContain('id="voiceLang"');
-    expect(html).toContain('<option value="ja-JP" selected>日本語</option>');
     expect(html).toContain('id="voiceStatus"');
     expect(html).toContain('id="voiceInterim"');
-    expect(html).toContain('音声入力: 待機中');
+    // メタ行・言語選択・自動投稿チェックは無い
+    expect(html).not.toContain('id="voiceLang"');
+    expect(html).not.toContain('en-US');
+    expect(html).not.toContain('English');
+    expect(html).not.toContain('id="voiceAutoSend"');
+    expect(html).not.toContain('id="composerMeta"');
+    expect(html).not.toContain('class="composerMeta"');
+    // 状態ラベルは hidden 初期値（待機中は無表示）で、idle 文言を常時出さない
+    expect(html).toContain('<span id="voiceStatus" class="voiceStatus" hidden></span>');
+    expect(html).not.toContain('音声入力: 待機中');
+    // 固定 ja-JP / 音声設定
+    expect(html).toContain("rec.lang = 'ja-JP'");
+    expect(script).not.toContain('voiceLang');
     expect(html).toContain('音声入力: 非対応ブラウザ');
     expect(html).toContain('音声入力: マイク権限が拒否されています');
-    for (const cls of ['vs-listening', 'vs-idle', 'vs-unsupported', 'vs-denied', 'vs-error']) {
+    for (const cls of ['vs-listening', 'vs-unsupported', 'vs-denied', 'vs-error']) {
       expect(html).toContain(`.voiceStatus.${cls}`);
     }
     expect(html).toContain('Web Speech API');
@@ -150,11 +160,14 @@ describe('voice input: HTML markers and constraints', () => {
     expect(html).toContain('interimResults = true');
     expect(html).toContain('continuous = true');
     expect(html).toContain('認識中（途中結果）:');
+    // 文字数は非表示、自動投稿は既定ON固定（チェックUIなし）
+    expect(html).toContain('id="charCount" hidden');
+    expect(html).not.toContain('id="voiceAutoSend"');
+    expect(html).not.toContain("$('voiceAutoSend')");
+    expect(voiceCode).toMatch(/function voiceAutoSendEnabled\(\)\{\s*return true;\s*\}/);
   });
 
   it('voice code never sends audio to server; auto-post only via composer sendMessage', () => {
-    expect(html).toContain('id="voiceAutoSend" checked');
-    expect(html).toContain('自動投稿');
     expect(voiceCode).toContain('scheduleVoiceAutoSend');
     expect(voiceCode).toContain('sendMessage()');
     expect(voiceCode).not.toContain('api(');
@@ -171,32 +184,33 @@ describe('voice input: HTML markers and constraints', () => {
 });
 
 describe('voice input: mocked Web Speech API behavior', () => {
-  it('unsupported browser: button disabled with text reason, normal text input untouched', () => {
+  it('unsupported browser: disabled button + reason label; normal text input untouched', () => {
     const { els, api } = makeHarness({ speech: false });
     api.initVoiceInput();
     expect(els.voiceBtn.disabled).toBe(true);
+    expect(els.voiceStatus.hidden).toBe(false);
     expect(els.voiceStatus.className).toContain('vs-unsupported');
     expect(els.voiceStatus.textContent).toBe('音声入力: 非対応ブラウザ');
-    expect(els.voiceStatus.hidden).toBe(false);
     els.cBody.value = '通常入力';
     expect(els.cBody.disabled).toBe(false);
     api.appendVoiceText('追記');
     expect(els.cBody.value).toBe('通常入力追記');
   });
 
-  it('insecure context (not HTTPS) is disabled with reason', () => {
+  it('insecure context (not HTTPS) is disabled with reason label', () => {
     const { els, api } = makeHarness({ speech: true, secure: false });
     api.initVoiceInput();
     expect(els.voiceBtn.disabled).toBe(true);
+    expect(els.voiceStatus.hidden).toBe(false);
     expect(els.voiceStatus.textContent).toBe('音声入力: HTTPSが必要');
   });
 
-  it('start -> interim shown -> final appended without erasing -> stop -> end', () => {
+  it('idle (待機中) shows no status; start shows listening; final appends; stop/idle hides', () => {
     const { els, api, FakeSR, state } = makeHarness({ speech: true });
-    els.voiceAutoSend.checked = false;
     api.initVoiceInput();
     expect(els.voiceBtn.disabled).toBe(false);
-    expect(els.voiceStatus.textContent).toBe('音声入力: 待機中');
+    expect(els.voiceStatus.hidden).toBe(true); // 待機中は無表示
+    expect(els.voiceStatus.textContent).toBe('');
 
     let inputEvents = 0;
     els.cBody.addEventListener('input', () => {
@@ -215,6 +229,7 @@ describe('voice input: mocked Web Speech API behavior', () => {
     expect(els.voiceBtn.classList.contains('listening')).toBe(true);
 
     rec.onstart();
+    expect(els.voiceStatus.hidden).toBe(false);
     expect(els.voiceStatus.textContent).toContain('認識中');
     expect(els.voiceStatus.className).toContain('vs-listening');
 
@@ -227,6 +242,7 @@ describe('voice input: mocked Web Speech API behavior', () => {
     expect(els.cBody.value).toBe('既存テキスト確定テキスト');
     expect(inputEvents).toBe(1);
     expect(els.voiceInterim.hidden).toBe(true);
+    api.cancelVoiceAutoSend();
 
     // English/ASCII boundary gets a space; Japanese does not
     els.cBody.value = 'hello';
@@ -236,18 +252,20 @@ describe('voice input: mocked Web Speech API behavior', () => {
     api.appendVoiceText('のみ');
     expect(els.cBody.value).toBe('のみ');
 
-    // stop button -> onend resets state
+    // stop button -> onend resets state (empty body -> no auto timer -> idle hidden)
+    els.cBody.value = '';
     api.voiceButtonClick();
     expect(rec.stopped).toBe(true);
     rec.onend();
     expect(api.getVoice().listening).toBe(false);
-    expect(els.voiceStatus.textContent).toBe('音声入力: 停止中');
+    expect(els.voiceStatus.hidden).toBe(true);
+    expect(els.voiceStatus.textContent).toBe('');
     expect(els.voiceBtn.getAttribute('aria-label')).toBe('音声入力');
     expect(els.voiceBtn.classList.contains('listening')).toBe(false);
     expect(state.current).toBe('general');
   });
 
-  it('permission denied: disabled button + label reason; normal text input still works', () => {
+  it('permission denied: disabled button + visible reason; normal text input still works', () => {
     const { els, api, FakeSR } = makeHarness({ speech: true });
     api.initVoiceInput();
     api.voiceButtonClick();
@@ -255,6 +273,7 @@ describe('voice input: mocked Web Speech API behavior', () => {
     rec.onerror({ error: 'not-allowed' });
     expect(api.getVoice().denied).toBe(true);
     expect(els.voiceBtn.disabled).toBe(true);
+    expect(els.voiceStatus.hidden).toBe(false);
     expect(els.voiceStatus.className).toContain('vs-denied');
     expect(els.voiceStatus.textContent).toContain('マイク権限が拒否されています');
     rec.onend();
@@ -274,11 +293,12 @@ describe('voice input: mocked Web Speech API behavior', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(els.voiceBtn.disabled).toBe(true);
+    expect(els.voiceStatus.hidden).toBe(false);
     expect(els.voiceStatus.className).toContain('vs-denied');
     expect(els.voiceStatus.textContent).toContain('マイク権限が拒否されています');
   });
 
-  it('abort drops pending results and clears interim (used on send/channel switch)', () => {
+  it('abort drops pending results and clears interim; idle status hidden', () => {
     const { els, api, FakeSR } = makeHarness({ speech: true });
     api.initVoiceInput();
     api.voiceButtonClick();
@@ -291,43 +311,56 @@ describe('voice input: mocked Web Speech API behavior', () => {
     expect(api.getVoice().listening).toBe(false);
     expect(els.voiceInterim.hidden).toBe(true);
     expect(els.cBody.value).toBe('base');
-    expect(els.voiceStatus.textContent).toBe('音声入力: 停止中');
+    expect(els.voiceStatus.hidden).toBe(true);
+    expect(els.voiceStatus.textContent).toBe('');
   });
 
-  it('error codes map to labeled states; no-speech returns to idle', () => {
-    const { els, api, FakeSR } = makeHarness({ speech: true });
-    api.initVoiceInput();
-    api.voiceButtonClick();
-    const rec = FakeSR.last;
-    rec.onerror({ error: 'no-speech' });
-    rec.onend();
-    expect(els.voiceStatus.textContent).toBe('音声入力: 停止中');
-    expect(els.voiceBtn.disabled).toBe(false);
-    api.voiceButtonClick();
-    FakeSR.last.onerror({ error: 'audio-capture' });
-    expect(els.voiceStatus.className).toContain('vs-error');
-    expect(els.voiceStatus.textContent).toContain('マイクが見つかりません');
+  it('no-speech returns to idle hidden; error is labeled and auto-hides after 4s', () => {
+    vi.useFakeTimers();
+    try {
+      const { els, api, FakeSR } = makeHarness({ speech: true });
+      api.initVoiceInput();
+      api.voiceButtonClick();
+      const rec = FakeSR.last;
+      rec.onerror({ error: 'no-speech' });
+      rec.onend();
+      expect(els.voiceStatus.hidden).toBe(true);
+      expect(els.voiceBtn.disabled).toBe(false);
+      api.voiceButtonClick();
+      FakeSR.last.onerror({ error: 'audio-capture' });
+      expect(els.voiceStatus.hidden).toBe(false);
+      expect(els.voiceStatus.className).toContain('vs-error');
+      expect(els.voiceStatus.textContent).toContain('マイクが見つかりません');
+      vi.advanceTimersByTime(4000);
+      expect(els.voiceStatus.hidden).toBe(true); // 一時表示
+      expect(els.voiceStatus.textContent).toBe('');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it('language select is honored and defaults to ja-JP', () => {
+  it('language is fixed to ja-JP (no selector, no other languages)', () => {
     const { els, api, FakeSR } = makeHarness({ speech: true });
+    expect(els.voiceLang).toBeUndefined();
     api.initVoiceInput();
     api.voiceButtonClick();
     expect(FakeSR.last.lang).toBe('ja-JP');
     FakeSR.last.onend();
-    els.voiceLang.value = 'en-US';
     api.voiceButtonClick();
-    expect(FakeSR.last.lang).toBe('en-US');
+    expect(FakeSR.last.lang).toBe('ja-JP');
+    api.abortVoiceRecognition();
   });
 
-  it('auto-post ON (default): final + 1.5s silence sends once; interim postpones', () => {
+  it('auto-post is fixed ON (default): final + 1.5s silence sends once; interim postpones', () => {
     vi.useFakeTimers();
     try {
       const { els, api, FakeSR, getSendCount } = makeHarness({ speech: true });
       api.initVoiceInput();
+      expect(api.voiceAutoSendEnabled()).toBe(true);
       api.voiceButtonClick();
       const rec = FakeSR.last;
       rec.onresult({ resultIndex: 0, results: [resultItem('自動で送って', true)] });
+      expect(els.voiceStatus.hidden).toBe(false);
       expect(els.voiceStatus.textContent).toContain('自動投稿まで1.5秒');
       vi.advanceTimersByTime(1000);
       rec.onresult({ resultIndex: 1, results: [resultItem('自動で送って', true), resultItem('まだ話してる', false)] });
@@ -339,10 +372,13 @@ describe('voice input: mocked Web Speech API behavior', () => {
       vi.advanceTimersByTime(1);
       expect(getSendCount()).toBe(1);
       expect(els.cBody.value).toContain('自動で送って');
-    } finally { vi.useRealTimers(); }
+      api.cancelVoiceAutoSend();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it('auto-post cancelled by editing the composer or switching OFF', () => {
+  it('auto-post cancelled by editing the composer (fixed ON cannot be switched off)', () => {
     vi.useFakeTimers();
     try {
       const { els, api, FakeSR, getSendCount } = makeHarness({ speech: true });
@@ -351,16 +387,17 @@ describe('voice input: mocked Web Speech API behavior', () => {
       FakeSR.last.onresult({ resultIndex: 0, results: [resultItem('直したい', true)] });
       els.cBody.value = '直した';
       els.cBody.dispatchEvent(new FakeEvent('input'));
-      expect(els.voiceStatus.textContent).toContain('自動投稿を取消');
+      expect(els.voiceStatus.hidden).toBe(true); // idle notice hidden
       vi.advanceTimersByTime(5000);
       expect(getSendCount()).toBe(0);
-      // OFF switch also cancels
-      FakeSR.last.onresult({ resultIndex: 1, results: [resultItem('もう一回', true)] });
-      els.voiceAutoSend.checked = false;
-      els.voiceAutoSend.dispatchEvent(new FakeEvent('change'));
-      vi.advanceTimersByTime(5000);
-      expect(getSendCount()).toBe(0);
-    } finally { vi.useRealTimers(); }
+      // no OFF toggle exists; next final still auto-posts after 1.5s
+      FakeSR.last.onresult({ resultIndex: 0, results: [resultItem('もう一回', true)] });
+      expect(api.voiceAutoSendEnabled()).toBe(true);
+      vi.advanceTimersByTime(1500);
+      expect(getSendCount()).toBe(1);
+      api.cancelVoiceAutoSend();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
-
