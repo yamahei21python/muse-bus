@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { renderAppHtml } from '../src/web';
 
 const html = renderAppHtml();
@@ -61,10 +61,11 @@ function makeElement(id: string) {
 
 function makeHarness(opts: { speech?: boolean; secure?: boolean; permission?: string } = {}) {
   const els: Record<string, any> = {};
-  for (const id of ['voiceBtn', 'voiceLang', 'voiceStatus', 'voiceInterim', 'cBody']) {
+  for (const id of ['voiceBtn', 'voiceLang', 'voiceStatus', 'voiceInterim', 'cBody', 'voiceAutoSend']) {
     els[id] = makeElement(id);
   }
   els.voiceLang.value = 'ja-JP';
+  els.voiceAutoSend.checked = true;
   const state: any = { current: 'general', sending: false };
   const win: any = { isSecureContext: opts.secure !== false };
   class FakeSR {
@@ -100,6 +101,7 @@ function makeHarness(opts: { speech?: boolean; secure?: boolean; permission?: st
       query: () => Promise.resolve({ state: opts.permission, onchange: null }),
     };
   }
+  let sendCount = 0;
   const factory = new Function(
     '$',
     'state',
@@ -107,7 +109,9 @@ function makeHarness(opts: { speech?: boolean; secure?: boolean; permission?: st
     'Event',
     'window',
     'navigator',
-    `${voiceCode}\nreturn { initVoiceInput, voiceButtonClick, startVoiceRecognition, stopVoiceRecognition, abortVoiceRecognition, appendVoiceText, renderVoiceButton, setVoiceStatus, setVoiceInterim, getVoice: function(){ return voice; } };`,
+    'sendMessage',
+    'pendingFiles',
+    `${voiceCode}\nreturn { initVoiceInput, voiceButtonClick, startVoiceRecognition, stopVoiceRecognition, abortVoiceRecognition, appendVoiceText, renderVoiceButton, setVoiceStatus, setVoiceInterim, scheduleVoiceAutoSend, cancelVoiceAutoSend, getVoice: function(){ return voice; } };`,
   );
   const api = factory(
     (id: string) => els[id],
@@ -116,8 +120,10 @@ function makeHarness(opts: { speech?: boolean; secure?: boolean; permission?: st
     FakeEvent,
     win,
     navigatorFake,
+    () => { sendCount++; },
+    [],
   );
-  return { els, state, api, FakeSR, win };
+  return { els, state, api, FakeSR, win, getSendCount: () => sendCount };
 }
 
 function resultItem(transcript: string, isFinal: boolean): any {
@@ -146,8 +152,11 @@ describe('voice input: HTML markers and constraints', () => {
     expect(html).toContain('認識中（途中結果）:');
   });
 
-  it('voice code never sends audio to server and never auto-posts', () => {
-    expect(voiceCode).not.toContain('sendMessage');
+  it('voice code never sends audio to server; auto-post only via composer sendMessage', () => {
+    expect(html).toContain('id="voiceAutoSend" checked');
+    expect(html).toContain('自動投稿');
+    expect(voiceCode).toContain('scheduleVoiceAutoSend');
+    expect(voiceCode).toContain('sendMessage()');
     expect(voiceCode).not.toContain('api(');
     expect(voiceCode).not.toContain('fetch(');
     expect(voiceCode).not.toContain('/api/');
@@ -184,6 +193,7 @@ describe('voice input: mocked Web Speech API behavior', () => {
 
   it('start -> interim shown -> final appended without erasing -> stop -> end', () => {
     const { els, api, FakeSR, state } = makeHarness({ speech: true });
+    els.voiceAutoSend.checked = false;
     api.initVoiceInput();
     expect(els.voiceBtn.disabled).toBe(false);
     expect(els.voiceStatus.textContent).toBe('音声入力: 待機中');
@@ -309,4 +319,48 @@ describe('voice input: mocked Web Speech API behavior', () => {
     api.voiceButtonClick();
     expect(FakeSR.last.lang).toBe('en-US');
   });
+
+  it('auto-post ON (default): final + 1.5s silence sends once; interim postpones', () => {
+    vi.useFakeTimers();
+    try {
+      const { els, api, FakeSR, getSendCount } = makeHarness({ speech: true });
+      api.initVoiceInput();
+      api.voiceButtonClick();
+      const rec = FakeSR.last;
+      rec.onresult({ resultIndex: 0, results: [resultItem('自動で送って', true)] });
+      expect(els.voiceStatus.textContent).toContain('自動投稿まで1.5秒');
+      vi.advanceTimersByTime(1000);
+      rec.onresult({ resultIndex: 1, results: [resultItem('自動で送って', true), resultItem('まだ話してる', false)] });
+      vi.advanceTimersByTime(5000);
+      expect(getSendCount()).toBe(0); // interim cancelled the pending post
+      rec.onresult({ resultIndex: 1, results: [resultItem('自動で送って', true), resultItem('続き', true)] });
+      vi.advanceTimersByTime(1499);
+      expect(getSendCount()).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(getSendCount()).toBe(1);
+      expect(els.cBody.value).toContain('自動で送って');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('auto-post cancelled by editing the composer or switching OFF', () => {
+    vi.useFakeTimers();
+    try {
+      const { els, api, FakeSR, getSendCount } = makeHarness({ speech: true });
+      api.initVoiceInput();
+      api.voiceButtonClick();
+      FakeSR.last.onresult({ resultIndex: 0, results: [resultItem('直したい', true)] });
+      els.cBody.value = '直した';
+      els.cBody.dispatchEvent(new FakeEvent('input'));
+      expect(els.voiceStatus.textContent).toContain('自動投稿を取消');
+      vi.advanceTimersByTime(5000);
+      expect(getSendCount()).toBe(0);
+      // OFF switch also cancels
+      FakeSR.last.onresult({ resultIndex: 1, results: [resultItem('もう一回', true)] });
+      els.voiceAutoSend.checked = false;
+      els.voiceAutoSend.dispatchEvent(new FakeEvent('change'));
+      vi.advanceTimersByTime(5000);
+      expect(getSendCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
 });
+
