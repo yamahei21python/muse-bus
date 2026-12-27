@@ -24,7 +24,9 @@
     "db:migrate:autostart": "wrangler d1 execute muse-bus --remote --file=./migrations/0010_idea_autostart.sql",
     "db:migrate:autostart:local": "wrangler d1 execute muse-bus --local --file=./migrations/0010_idea_autostart.sql",
     "db:migrate:routing": "wrangler d1 execute muse-bus --remote --file=./migrations/0011_routing_live.sql",
-    "db:migrate:routing:local": "wrangler d1 execute muse-bus --local --file=./migrations/0011_routing_live.sql"
+    "db:migrate:routing:local": "wrangler d1 execute muse-bus --local --file=./migrations/0011_routing_live.sql",
+    "db:migrate:gate": "wrangler d1 execute muse-bus --remote --file=./migrations/0012_task_gate.sql",
+    "db:migrate:gate:local": "wrangler d1 execute muse-bus --local --file=./migrations/0012_task_gate.sql"
   },
   "engines": {
     "node": ">=18"

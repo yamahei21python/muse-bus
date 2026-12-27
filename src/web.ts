@@ -147,6 +147,47 @@ export function renderAppHtml(): string {
   .ideaFlag.warn { border-color: var(--warn); color: var(--warn); }
   .ideaFlag.ok { border-color: var(--ok); color: var(--ok); }
   .ideaFlag.bad { border-color: var(--bad); color: var(--bad); }
+  /* Phase E: channel state (color + text label are always shown together) */
+  .chanBtn.cs-needs-decision { border-left: 4px solid var(--warn); }
+  .chanBtn.cs-in-progress { border-left: 4px solid var(--accent); }
+  .chanBtn.cs-unread { border-left: 4px solid #c792ff; }
+  .chanBtn.cs-done { border-left: 4px solid var(--ok); }
+  .chanBtn.cs-quiet { border-left: 4px solid var(--line); }
+  .chanStateTag { font-size: 10px; padding: 0 5px; border-radius: 7px; border: 1px solid var(--line); margin-left: 4px; color: var(--muted); white-space: nowrap; }
+  .chanStateTag.needs-decision { color: var(--warn); border-color: var(--warn); }
+  .chanStateTag.in-progress { color: var(--accent); border-color: var(--accent); }
+  .chanStateTag.unread { color: #c792ff; border-color: #c792ff; }
+  .chanStateTag.done { color: var(--ok); border-color: var(--ok); }
+  .chanStateTag.quiet { color: var(--muted); }
+  .chStateBanner { font-size: 12px; padding: 2px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel2); color: var(--fg); max-width: 100%; }
+  .chStateBanner.cs-needs-decision { border-color: var(--warn); }
+  .chStateBanner.cs-in-progress { border-color: var(--accent); }
+  .chStateBanner.cs-unread { border-color: #c792ff; }
+  .chStateBanner.cs-done { border-color: var(--ok); }
+  #needsBtn.on { background: #29405e; border-color: var(--accent); }
+  #needsBadge { border-color: var(--warn); color: var(--warn); margin-left: 3px; }
+  .needsPane { flex: 1; overflow-y: auto; padding: 12px; }
+  .needsTop { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+  .needsTop h2 { margin: 0; font-size: 16px; }
+  .needsSection { font-size: 12px; color: var(--muted); margin: 14px 0 6px; text-transform: uppercase; letter-spacing: .05em; }
+  .needsCard { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 8px; font-size: 13px; }
+  .needsCard.k-approval_request { border-left-color: var(--warn); }
+  .needsCard.k-ask { border-left-color: var(--accent); }
+  .needsCard.k-gate { border-left-color: var(--bad); }
+  .needsCard.k-stale_working, .needsCard.k-agent_stale { border-left-color: var(--bad); }
+  .needsCard.k-ack_cant, .needsCard.k-discuss { border-left-color: var(--warn); }
+  .needsCard.waitCard { border-left-color: var(--accent); opacity: .92; }
+  .needsCard.expired { box-shadow: 0 0 0 1px var(--bad) inset; }
+  .needsCard .nTitle { font-weight: 700; font-size: 14px; }
+  .needsCard .nRow { margin-top: 4px; font-size: 12px; }
+  .needsCard .nDetail { white-space: pre-wrap; word-break: break-word; margin-top: 4px; font-size: 12px; color: var(--muted); max-height: 96px; overflow: auto; }
+  .needsCard .nActions { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
+  .needsCard .noteInput { width: 180px; }
+  .badge.gate-open { border-color: var(--warn); color: var(--warn); }
+  .badge.gate-cleared { border-color: var(--ok); color: var(--ok); }
+  .badge.expiredTag { border-color: var(--bad); color: var(--bad); }
+  .badge.kindTag { border-color: var(--accent); color: var(--accent); }
+  .notifyOff { opacity: .55; }
   @media (max-width: 760px) { .sidebar { width: 150px; min-width: 130px; } .feedHead input { width: 120px; } }
 </style>
 </head>
@@ -165,7 +206,9 @@ export function renderAppHtml(): string {
   <header>
     <div class="brand"><button id="sidebarToggle" title="チャンネル欄の表示/非表示" aria-label="チャンネル欄の表示/非表示">☰<span id="sidebarPendingBadge" hidden></span></button> muse-bus <span id="pauseBadge" class="badge"></span></div>
     <div class="controls">
+      <button id="needsBtn" title="要判断とWaitingを分けて表示">Needs you <span id="needsBadge" class="badge" hidden>0</span></button>
       <button id="ideasBtn">アイデア</button>
+      <button id="notifyBtn" hidden>通知ON</button>
       <button id="pauseBtn">停止</button>
       <button id="logoutBtn">logout</button>
     </div>
@@ -200,6 +243,13 @@ export function renderAppHtml(): string {
       <div id="pendingList"></div>
     </aside>
     <main class="feedPane">
+      <section id="needsPane" class="needsPane" hidden>
+        <div class="needsTop"><h2>Needs you / Waiting</h2><span id="needsCounts" class="muted"></span><button id="needsRefreshBtn">更新</button></div>
+        <h3 class="needsSection">Needs you（あなたの判断待ち） <span id="needsNeedsCount" class="badge">0</span></h3>
+        <div id="needsList"></div>
+        <h3 class="needsSection">Waiting（待機中・判断待ちではない） <span id="needsWaitingCount" class="badge">0</span></h3>
+        <div id="waitingList"></div>
+      </section>
       <section id="ideasPane" class="ideasPane" hidden>
         <div class="ideasTop"><h2>アイデアボード</h2><span id="ideasCounts" class="muted"></span><button id="ideaRefreshBtn">更新</button></div>
         <details id="ideaCreateFold" class="ideaCreateFold">
@@ -224,6 +274,7 @@ export function renderAppHtml(): string {
       </section>
       <div id="feedHead" class="feedHead">
         <strong id="chTitle"></strong>
+        <span id="channelStateBanner" class="chStateBanner" hidden></span>
         <span id="archivedBadge" class="badge" hidden>アーカイブ中（閲覧のみ）</span>
         <button id="archiveToggleBtn" hidden>アーカイブ</button>
         <button id="exportMdBtn" title="全メッセージをMarkdownでダウンロード">export md</button>
@@ -267,7 +318,7 @@ export function renderAppHtml(): string {
 </div>
 <script>
 (function(){
-  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false, loadGen: 0, ideasView: false, ideas: [] };
+  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false, loadGen: 0, ideasView: false, ideas: [], needsView: false, needs: { needs: [], waiting: [], counts: {} }, channelStates: {}, push: {} };
   function $(id){ return document.getElementById(id); }
   function esc(s){
     return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function(c){
@@ -402,6 +453,7 @@ export function renderAppHtml(): string {
     state.channels = ch.channels || [];
     renderChannels();
     await refreshStatus();
+    initNotifications();
     var hash = (location.hash || '').replace('#ch=', '');
     var firstActive = state.channels.find(function(c){ return !c.archived_at; });
     var initial = state.channels.some(function(c){ return c.id === hash; }) ? hash : (firstActive ? firstActive.id : (state.channels[0] ? state.channels[0].id : ''));
@@ -419,9 +471,30 @@ export function renderAppHtml(): string {
   }
   function isArchivedChannel(c){ return !!(c && c.archived_at); }
   function currentArchived(){ return isArchivedChannel(currentChannel()); }
+  function channelStateFor(c){
+    return (c && state.channelStates[c.id]) || null;
+  }
   function channelButton(c){
     var label = (c.name || c.id) + (c.access === 'invite' ? ' 🔒' : '') + (isArchivedChannel(c) ? ' (アーカイブ済み)' : '');
-    return '<button class="chanBtn' + (c.id === state.current ? ' active' : '') + (isArchivedChannel(c) ? ' archived' : '') + '" data-channel="' + esc(c.id) + '">' + esc(label) + '</button>';
+    var st = channelStateFor(c);
+    var tag = '';
+    if (st) {
+      var badgeTxt = st.badge > 0 ? ' ' + st.badge : '';
+      tag = ' <span class="chanStateTag ' + esc(st.css_class) + '">' + esc(st.label + badgeTxt) + '</span>';
+    }
+    var cls = 'chanBtn' + (c.id === state.current ? ' active' : '') + (isArchivedChannel(c) ? ' archived' : '') + (st ? ' cs-' + st.css_class : '');
+    return '<button class="' + cls + '" data-channel="' + esc(c.id) + '">' + esc(label) + tag + '</button>';
+  }
+  function renderChannelStateBanner(){
+    var banner = $('channelStateBanner');
+    if (!banner) return;
+    var c = currentChannel();
+    var st = c ? channelStateFor(c) : null;
+    if (!st || state.ideasView || state.needsView) { banner.hidden = true; banner.innerHTML = ''; return; }
+    banner.hidden = false;
+    banner.className = 'chStateBanner cs-' + st.css_class;
+    var who = (st.waiting_on && st.waiting_on.length) ? ('待ち: ' + st.waiting_on.join(', ') + ' — ') : '';
+    banner.innerHTML = '<span class="chanStateTag ' + esc(st.css_class) + '">' + esc(st.label) + (st.badge > 0 ? ' ' + esc(String(st.badge)) : '') + '</span> ' + esc(who + st.summary);
   }
   function renderChannels(){
     // Archived channels live in their own collapsed fold below the active
@@ -434,6 +507,7 @@ export function renderAppHtml(): string {
     $('archivedCount').textContent = String(archived.length);
     renderMemberPanel();
     renderArchiveControls();
+    renderChannelStateBanner();
   }
   function renderArchiveControls(){
     var c = currentChannel();
@@ -586,6 +660,12 @@ export function renderAppHtml(): string {
     (data.messages || []).forEach(upsertState);
     renderFeed();
     scrollBottom();
+    // Owner read cursor: mark the opened channel read so channel-state unread
+    // clears on the next status refresh (best effort, UI only).
+    if (state.lastSeq > 0) {
+      api('/api/channels/' + encodeURIComponent(ch) + '/read', { method: 'POST', body: { last_seq: state.lastSeq } })
+        .catch(function(){});
+    }
   }
   async function openThread(rootId){
     var gen = ++state.loadGen;
@@ -787,6 +867,11 @@ export function renderAppHtml(): string {
       }
       h += '</div>';
     }
+    if (m.gate && m.gate.status === 'open') {
+      h += '<div class="mdetails"><span class="badge gate-open">GATE: blocked</span> ' + esc(m.gate.reason || '') + ' — ownerのdecision記録で解除</div>';
+    } else if (m.gate && m.gate.status === 'cleared') {
+      h += '<div class="mdetails"><span class="badge gate-cleared">GATE解除済</span>' + (m.gate.decision_id ? ' decision ' + esc(refNo(m.gate.decision_id)) : '') + '</div>';
+    }
     if (m.meta && m.meta.copied) h += '<div class="copied">写した印: <code>' + esc(m.meta.copied.ref) + '</code> by ' + esc(displayName(m.meta.copied.by)) + ' @ ' + esc(fmtDateTime(m.meta.copied.at)) + '</div>';
     if (m.meta && m.meta.promoted_to) h += '<div class="copied">decisionへ昇格済: <code>' + esc(refNo(m.meta.promoted_to)) + '</code></div>';
     if (m.meta && m.meta.source_id) h += '<div class="copied">source: <code>' + esc(refNo(m.meta.source_id)) + '</code></div>';
@@ -807,6 +892,7 @@ export function renderAppHtml(): string {
       });
       h += '<select data-assign-for="' + esc(m.id) + '">' + agentOptions(m.assignee_id || '', []) + '</select> ';
       h += '<button data-action="assign" data-id="' + esc(m.id) + '">担当変更</button> ';
+      if (!(m.gate && m.gate.status === 'open')) h += '<button data-action="gate" data-id="' + esc(m.id) + '" title="ownerのdecision記録までタスク実行をblock">gate設定</button> ';
     }
     if (m.type !== 'decision' && !(m.meta && m.meta.promoted_to)) h += '<button data-action="promote" data-id="' + esc(m.id) + '">decision昇格</button> ';
     if (m.type === 'decision' && !(m.meta && m.meta.copied)) h += '<button data-action="copied" data-id="' + esc(m.id) + '">写した印</button> ';
@@ -843,7 +929,13 @@ export function renderAppHtml(): string {
           body: { decision: action === 'approve' ? 'approved' : 'denied', note: noteEl ? noteEl.value : '' }
         });
         await refreshStatus();
-        await reloadCurrent();
+        if (state.needsView) await loadNeeds(); else await reloadCurrent();
+      } else if (action === 'gate') {
+        var gateReason = window.prompt('gate理由（任意・ownerのdecision記録まで実行をblock）', '');
+        if (gateReason === null) return;
+        await api('/api/messages/' + encodeURIComponent(id) + '/gate', { method: 'POST', body: gateReason.trim() ? { reason: gateReason.trim() } : {} });
+        await refreshStatus();
+        if (state.needsView) await loadNeeds(); else await reloadCurrent();
       } else if (action === 'task') {
         await api('/api/messages/' + encodeURIComponent(id) + '/task', { method: 'POST', body: { status: btn.getAttribute('data-status') } });
       } else if (action === 'assign') {
@@ -856,6 +948,7 @@ export function renderAppHtml(): string {
         if (bodyText === null) return;
         await api('/api/messages/' + encodeURIComponent(id) + '/promote', { method: 'POST', body: bodyText.trim() ? { body: bodyText.trim() } : {} });
         await refreshStatus();
+        if (state.needsView) await loadNeeds();
       } else if (action === 'copied') {
         var ref = window.prompt('写した印 ref（例: muse-brain@<commit>:<path>#L12）', '');
         if (!ref) return;
@@ -874,18 +967,25 @@ export function renderAppHtml(): string {
   $('feed').addEventListener('click', handleActionClick);
   $('pendingList').addEventListener('click', handleActionClick);
   $('searchResults').addEventListener('click', handleActionClick);
+  $('needsPane').addEventListener('click', handleActionClick);
   $('threadCtx').addEventListener('click', handleActionClick);
   $('threadCtxHead').addEventListener('click', handleActionClick);
 
-  function exitIdeasView(){
+  function closePanes(){
     state.ideasView = false;
+    state.needsView = false;
     $('ideasPane').hidden = true;
+    $('needsPane').hidden = true;
     $('feedHead').hidden = false;
     $('feed').hidden = false;
     $('composer').hidden = false;
     $('ideasBtn').classList.remove('on');
+    $('needsBtn').classList.remove('on');
+    renderChannelStateBanner();
   }
+  function exitIdeasView(){ closePanes(); }
   async function enterIdeasView(){
+    closePanes();
     state.ideasView = true;
     $('ideasPane').hidden = false;
     $('feedHead').hidden = true;
@@ -895,7 +995,102 @@ export function renderAppHtml(): string {
     $('ideasBtn').classList.add('on');
     await loadIdeas();
   }
+  async function enterNeedsView(){
+    closePanes();
+    state.needsView = true;
+    $('needsPane').hidden = false;
+    $('feedHead').hidden = true;
+    $('feed').hidden = true;
+    $('composer').hidden = true;
+    $('searchResults').hidden = true;
+    $('needsBtn').classList.add('on');
+    await loadNeeds();
+  }
   $('ideasBtn').onclick = function(){ enterIdeasView(); };
+  $('needsBtn').onclick = function(){ if (state.needsView) closePanes(); else enterNeedsView(); };
+  $('needsRefreshBtn').onclick = function(){ loadNeeds(); };
+  var NEEDS_KIND_LABELS = { approval_request: '承認依頼', ask: '質問(ask)', discuss: 'discuss返答', ack_cant: '実行不可', stale_working: '無更新working', agent_stale: '応答なし', gate: 'gate（decision待ち）' };
+  function needsJumpHtml(item){
+    if (!item.channel_id) return '';
+    var root = item.root_id || item.thread_id || item.message_id;
+    return '<button data-action="jump" data-channel="' + esc(item.channel_id) + '" data-root="' + esc(root) + '">開く</button>';
+  }
+  function renderNeedsCard(item){
+    var h = '<div class="needsCard k-' + esc(item.kind) + (item.expired ? ' expired' : '') + '" data-item-key="' + esc(item.item_key) + '">';
+    h += '<div class="nTitle">' + esc(item.title || item.kind) + ' <span class="badge kindTag">' + esc(NEEDS_KIND_LABELS[item.kind] || item.kind) + '</span>';
+    if (item.expired) h += ' <span class="badge expiredTag">期限切れ/超過</span>';
+    if (item.read) h += ' <span class="badge">既読</span>';
+    h += '</div>';
+    h += '<div class="nRow muted">待ち: <b>' + esc(displayName(item.waiting_on, item.waiting_on)) + '</b> · [' + esc(item.channel_id || '-') + ']' + (item.seq ? ' #' + esc(String(item.seq)) : '') + (item.deadline ? ' · 期限 ' + esc(fmtDateTime(item.deadline)) : '') + '</div>';
+    h += '<div class="nRow">判断: ' + esc(item.decision || '') + '</div>';
+    if (item.detail) h += '<div class="nDetail">' + esc(item.detail) + '</div>';
+    h += '<div class="nActions">';
+    if (item.kind === 'approval_request') {
+      h += '<input class="noteInput" data-note-for="' + esc(item.message_id) + '" placeholder="note (拒否は必須)">';
+      h += ' <button data-action="approve" data-id="' + esc(item.message_id) + '">承認</button>';
+      h += ' <button data-action="deny" class="danger" data-id="' + esc(item.message_id) + '">拒否</button>';
+    } else if (item.kind === 'ask') {
+      (item.options || []).forEach(function(o){
+        if (typeof o.option_index === 'number') h += '<button data-needs-answer="' + esc(String(o.option_index)) + '" data-id="' + esc(item.message_id) + '">' + esc(o.label || o.option) + '</button> ';
+      });
+      if (!(item.options || []).length) h += '<button data-action="jump" data-channel="' + esc(item.channel_id) + '" data-root="' + esc(item.root_id || item.message_id) + '">開いて回答</button> ';
+    } else if (item.kind === 'gate') {
+      h += '<button data-action="promote" data-id="' + esc(item.message_id) + '" title="owner decisionでgate解除">decision記録（owner）</button> ';
+      h += '<span class="muted">※ decision記録のみで解除（解決ボタンなし）</span>';
+    } else {
+      h += '<button data-needs-resolve="' + esc(item.item_key) + '">解決にする</button> ';
+    }
+    h += needsJumpHtml(item);
+    h += '</div></div>';
+    return h;
+  }
+  function renderWaitingCard(item){
+    var h = '<div class="needsCard waitCard" data-item-key="' + esc(item.item_key) + '">';
+    h += '<div class="nTitle">' + esc(item.title || '待機') + ' <span class="badge">Waiting: ' + esc(item.wait_type || item.waiting_on || '') + '</span></div>';
+    h += '<div class="nRow muted">待ち: <b>' + esc(displayName(item.waiting_on, item.waiting_on)) + '</b> · [' + esc(item.channel_id || '-') + ']' + (item.seq ? ' #' + esc(String(item.seq)) : '') + (item.deadline ? ' · 期限 ' + esc(fmtDateTime(item.deadline)) : '') + '</div>';
+    if (item.detail) h += '<div class="nDetail">' + esc(item.detail) + '</div>';
+    h += '<div class="nActions"><button data-needs-resolve="' + esc(item.item_key) + '">待機解除/確認済み</button> ' + needsJumpHtml(item) + '</div></div>';
+    return h;
+  }
+  function renderNeeds(){
+    var needs = (state.needs && state.needs.needs) || [];
+    var waiting = (state.needs && state.needs.waiting) || [];
+    var counts = (state.needs && state.needs.counts) || {};
+    $('needsCounts').textContent = '要判断 ' + (counts.needs != null ? counts.needs : needs.length) + ' / 待機 ' + (counts.waiting != null ? counts.waiting : waiting.length);
+    $('needsNeedsCount').textContent = String(needs.length);
+    $('needsWaitingCount').textContent = String(waiting.length);
+    $('needsList').innerHTML = needs.length ? needs.map(renderNeedsCard).join('') : '<div class="muted">なし</div>';
+    $('waitingList').innerHTML = waiting.length ? waiting.map(renderWaitingCard).join('') : '<div class="muted">なし</div>';
+  }
+  async function loadNeeds(){
+    try {
+      var data = await api('/api/needs-you');
+      state.needs = { needs: data.needs || [], waiting: data.waiting || [], counts: data.counts || {} };
+      renderNeeds();
+    } catch (e) { $('needsList').innerHTML = '<div class="err">' + esc(e.message) + '</div>'; }
+  }
+  function renderNeedsBadge(){
+    var cs = (state.status && state.status.counts) || {};
+    var n = cs.needs_you || 0;
+    var b = $('needsBadge');
+    b.textContent = String(n);
+    b.hidden = !n;
+  }
+  $('needsPane').addEventListener('click', async function(ev){
+    var ans = ev.target && ev.target.closest ? ev.target.closest('button[data-needs-answer]') : null;
+    var res = ev.target && ev.target.closest ? ev.target.closest('button[data-needs-resolve]') : null;
+    try {
+      if (ans) {
+        await api('/api/asks/' + encodeURIComponent(ans.getAttribute('data-id')) + '/answer', { method: 'POST', body: { option_index: Number(ans.getAttribute('data-needs-answer')), idempotency_key: uuid() } });
+        await refreshStatus();
+        await loadNeeds();
+      } else if (res) {
+        await api('/api/needs/resolve', { method: 'POST', body: { item_key: res.getAttribute('data-needs-resolve'), idempotency_key: uuid() } });
+        await refreshStatus();
+        await loadNeeds();
+      }
+    } catch (e) { window.alert(e.message); }
+  });
   $('ideaRefreshBtn').onclick = function(){ loadIdeas(); };
   async function loadIdeas(){
     try {
@@ -1031,11 +1226,23 @@ export function renderAppHtml(): string {
       }
       state.paused = !!st.paused;
       state.pending = st.pending_approvals || [];
+      state.channelStates = {};
+      (st.channel_states || []).forEach(function(cs){ state.channelStates[cs.channel_id] = cs; });
       renderPause();
       renderAgents(st);
       renderPending();
+      renderNeedsBadge();
+      if (state.needsView && st.needs_you) {
+        state.needs = {
+          needs: st.needs_you || [],
+          waiting: st.waiting || [],
+          counts: { needs: (st.counts && st.counts.needs_you) || 0, waiting: (st.counts && st.counts.waiting) || 0 }
+        };
+        renderNeeds();
+      }
       state.agents = (st.agents || []).filter(function(a){ return a.role === 'muse' && !a.revoked_at; });
       if (st.channels) { state.channels = st.channels; renderChannels(); }
+      renderChannelStateBanner();
       var prevAssignee = $('cAssignee').value;
       $('cAssignee').innerHTML = '<option value="">担当を選択</option>' + agentOptions(prevAssignee, []) + '<option value="owner">owner</option>';
       if (prevAssignee) $('cAssignee').value = prevAssignee;
@@ -1412,6 +1619,93 @@ export function renderAppHtml(): string {
     ev.preventDefault();
     sendMessage();
   });
+
+  // --- Phase E: Web Push notification ON button ---
+  // Secret未投入 (VAPID未設定) や非対応ブラウザでは無効表示のまま通常動作。
+  function pushSupported(){
+    return typeof navigator !== 'undefined' && ('serviceWorker' in navigator) && ('PushManager' in window) && ('Notification' in window);
+  }
+  function b64urlBytes(buf){
+    var bytes = new Uint8Array(buf);
+    var bin = '';
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+  }
+  function urlBase64ToUint8Array(base64String){
+    var padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+    var base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+    var raw = atob(base64);
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  async function initNotifications(){
+    var pk = null;
+    try { pk = await api('/api/push/public-key'); } catch (e) { pk = null; }
+    state.push = {
+      configured: !!(pk && pk.configured && pk.public_key),
+      publicKey: (pk && pk.public_key) || '',
+      supported: pushSupported(),
+      subscribed: false,
+      permission: (typeof Notification !== 'undefined') ? Notification.permission : 'unsupported'
+    };
+    if (state.push.configured && state.push.supported) {
+      try {
+        var reg = await navigator.serviceWorker.getRegistration('/');
+        var sub = reg ? await reg.pushManager.getSubscription() : null;
+        state.push.subscribed = !!sub;
+      } catch (e) { state.push.subscribed = false; }
+    }
+    renderNotifyButton();
+  }
+  function renderNotifyButton(){
+    var b = $('notifyBtn');
+    if (!b) return;
+    b.hidden = false;
+    var p = state.push || {};
+    b.classList.toggle('on', !!p.subscribed);
+    if (!p.supported) { b.disabled = true; b.textContent = '通知不可（非対応）'; b.title = 'このブラウザはWeb Push非対応'; return; }
+    if (!p.configured) { b.disabled = true; b.textContent = '通知不可（未設定）'; b.title = 'VAPID鍵が未投入のためWeb Pushは無効（通常動作）'; return; }
+    if (p.permission === 'denied') { b.disabled = true; b.textContent = '通知ブロック中'; b.title = 'ブラウザ設定で通知が拒否されています'; return; }
+    b.disabled = false;
+    b.textContent = p.subscribed ? '通知ON中' : '通知ON';
+    b.title = p.subscribed ? 'クリックでWeb Push通知を解除' : 'Web Push通知を登録';
+  }
+  async function toggleNotifications(){
+    var p = state.push || {};
+    if (!p.configured || !p.supported) return;
+    try {
+      if (p.subscribed) {
+        var reg = await navigator.serviceWorker.getRegistration('/');
+        var sub = reg ? await reg.pushManager.getSubscription() : null;
+        if (sub && !window.confirm('Web Push通知を解除する？')) return;
+        if (sub) {
+          await api('/api/push/unsubscribe', { method: 'POST', body: { endpoint: sub.endpoint } });
+          try { await sub.unsubscribe(); } catch (e) {}
+        }
+        state.push.subscribed = false;
+        renderNotifyButton();
+        return;
+      }
+      var perm = await Notification.requestPermission();
+      state.push.permission = perm;
+      if (perm !== 'granted') { renderNotifyButton(); window.alert('通知が許可されませんでした'); return; }
+      var swReg = await navigator.serviceWorker.register('/sw.js');
+      var existing = await swReg.pushManager.getSubscription();
+      var subscription = existing || await swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(p.publicKey) });
+      var j = subscription.toJSON ? subscription.toJSON() : { endpoint: subscription.endpoint, keys: {} };
+      var keys = j.keys || {};
+      if (!keys.p256dh && subscription.getKey) { var k1 = subscription.getKey('p256dh'); if (k1) keys.p256dh = b64urlBytes(k1); }
+      if (!keys.auth && subscription.getKey) { var k2 = subscription.getKey('auth'); if (k2) keys.auth = b64urlBytes(k2); }
+      await api('/api/push/subscribe', { method: 'POST', body: { endpoint: subscription.endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } } });
+      state.push.subscribed = true;
+      renderNotifyButton();
+    } catch (e) {
+      window.alert('通知登録に失敗: ' + e.message);
+      renderNotifyButton();
+    }
+  }
+  $('notifyBtn').onclick = toggleNotifications;
 
   async function init(){
     try {

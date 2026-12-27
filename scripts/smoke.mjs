@@ -911,6 +911,47 @@ async function main() {
     { mine: mineAcks.json, other: otherAcks.json, owner: ownerAcks.json },
   );
 
+
+  // --- Phase E: task gate + Needs you/Waiting + UI integration markers ---
+  const gateCh = 'gate' + randomUUID().replace(/-/g, '').slice(0, 6);
+  await call('POST', '/api/channels', { token: ownerToken, body: { id: gateCh, topic: 'gate smoke' } });
+  const gateTask = await call('POST', '/api/messages', { token: MAC, body: { channel_id: gateCh, type: 'task', body: 'gated smoke task', assignee_id: 'muse-oppo', task_status: 'todo', idempotency_key: 'smoke-' + randomUUID() } });
+  const gateTaskId = gateTask.json && gateTask.json.message && gateTask.json.message.id;
+  const gateAgent = await call('POST', `/api/messages/${gateTaskId}/gate`, { token: MAC, body: { reason: 'agent try' } });
+  check('gate: agent cannot gate task (403 owner_only)', gateAgent.status === 403 && gateAgent.json.error === 'owner_only', gateAgent.json);
+  const gateOwner = await call('POST', `/api/messages/${gateTaskId}/gate`, { token: ownerToken, body: { reason: 'owner decision first' } });
+  check('gate: owner opens gate with reason', gateOwner.status === 201 && gateOwner.json.message.gate && gateOwner.json.message.gate.status === 'open' && gateOwner.json.message.gate.reason === 'owner decision first', gateOwner.json);
+  const gateAck = await call('POST', `/api/messages/${gateTaskId}/ack`, { token: OPPO, body: { state: 'working' } });
+  check('gate: working ack blocked (409 gate_open)', gateAck.status === 409 && gateAck.json.error === 'gate_open', gateAck.json);
+  const gateDoing = await call('POST', `/api/messages/${gateTaskId}/task`, { token: OPPO, body: { status: 'doing' } });
+  check('gate: task doing blocked (409 gate_open)', gateDoing.status === 409 && gateDoing.json.error === 'gate_open', gateDoing.json);
+  const gateNeeds = await call('GET', '/api/needs-you', { token: ownerToken });
+  const gateNeedItem = ((gateNeeds.json && gateNeeds.json.needs) || []).find((n) => n.kind === 'gate' && n.message_id === gateTaskId);
+  const gateWaiting = ((gateNeeds.json && gateNeeds.json.waiting) || []).some((w) => w.message_id === gateTaskId);
+  check('gate: appears in Needs you (not Waiting)', gateNeeds.status === 200 && !!gateNeedItem && gateNeedItem.item_key === 'gate:' + gateTaskId && !gateWaiting, gateNeedItem);
+  const gateStates = await call('GET', '/api/channel-states', { token: ownerToken });
+  const gateChan = ((gateStates.json && gateStates.json.channels) || []).find((c) => c.channel_id === gateCh);
+  check('gate: channel state becomes needs_decision (要判断)', !!gateChan && gateChan.state === 'needs_decision' && gateChan.label === '要判断', gateChan);
+  const gateResolveOwner = await call('POST', '/api/needs/resolve', { token: ownerToken, body: { item_key: 'gate:' + gateTaskId } });
+  check('gate: needs/resolve cannot clear gate (400 gate_requires_decision)', gateResolveOwner.status === 400 && gateResolveOwner.json.error === 'gate_requires_decision', gateResolveOwner.json);
+  const gatePromoteAgent = await call('POST', `/api/messages/${gateTaskId}/promote`, { token: MAC, body: { body: 'agent decision' } });
+  check('gate: non-owner cannot clear via promote (403 gate_owner_only)', gatePromoteAgent.status === 403 && gatePromoteAgent.json.error === 'gate_owner_only', gatePromoteAgent.json);
+  const gatePromoteOwner = await call('POST', `/api/messages/${gateTaskId}/promote`, { token: ownerToken, body: { body: 'owner smoke decision' } });
+  check('gate: owner decision clears gate', gatePromoteOwner.status === 201 && gatePromoteOwner.json.message.type === 'decision', gatePromoteOwner.json);
+  const gateAfter = await call('GET', `/api/messages/${gateTaskId}`, { token: ownerToken });
+  check('gate: cleared message records decision_id', gateAfter.status === 200 && gateAfter.json.message.gate.status === 'cleared' && gateAfter.json.message.gate.decision_id === gatePromoteOwner.json.message.id, gateAfter.json && gateAfter.json.message.gate);
+  const gateAckOk = await call('POST', `/api/messages/${gateTaskId}/ack`, { token: OPPO, body: { state: 'working' } });
+  check('gate: working ack works after owner decision', gateAckOk.status === 200, gateAckOk.json);
+  const appE = await call('GET', '/app', { raw: true });
+  const appEText = await appE.res.text();
+  check('UI: Needs you pane / channel state colors / notify button served',
+    appE.status === 200 && appEText.includes('id="needsPane"') && appEText.includes('id="needsList"') &&
+      appEText.includes('id="waitingList"') && appEText.includes('id="notifyBtn"') &&
+      appEText.includes('通知不可（未設定）') && appEText.includes('channelStateBanner') && appEText.includes('cs-needs-decision'), null);
+  const pushPk = await call('GET', '/api/push/public-key', { token: ownerToken });
+  const pushPkAgent = await call('GET', '/api/push/public-key', { token: MAC });
+  check('notify: public-key owner-only + configured flag', pushPk.status === 200 && typeof pushPk.json.configured === 'boolean' && pushPkAgent.status === 403, { pk: pushPk.json, agent: pushPkAgent.status });
+
   // --- final sanity: unpause ---
   await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: false } });
 

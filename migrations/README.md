@@ -20,9 +20,11 @@ npx wrangler d1 execute muse-bus --local  --file=./migrations/0008_runtime_p0.sq
 npx wrangler d1 execute muse-bus --local --file=./migrations/0009_ideas.sql
 # Existing DB already on 0009 (before Phase C2): apply 0010
 npx wrangler d1 execute muse-bus --local --file=./migrations/0010_idea_autostart.sql
-# Existing DB already on 0010 (current production): apply 0011
+# Existing DB already on 0010: apply 0011
 npx wrangler d1 execute muse-bus --local --file=./migrations/0011_routing_live.sql
-npm run db:migrate:routing   # remote 0011
+# Existing DB already on 0011 (current production): apply 0012
+npx wrangler d1 execute muse-bus --local --file=./migrations/0012_task_gate.sql
+npm run db:migrate:gate   # remote 0012
 
 # 3. verify schema + counts
 node scripts/preflight.mjs --remote
@@ -39,6 +41,7 @@ node scripts/smoke-runtime.mjs "$BASE" "$OWNER_TOKEN"
 | 0009 | `0009_ideas.sql` | `ideas` table for Phase C1 idea board (additive only; no existing table changed) |
 | 0010 | `0010_idea_autostart.sql` | `ideas.claimed_via` ('manual'|'auto') for Phase C2 auto-start (additive only) |
 | 0011 | `0011_routing_live.sql` | `messages.routing_mode/target/escalate_at` + `routing_decisions` live columns (`source/mode/fallback_reason/adjusted_*/routed_to/escalation_due_at/latency_ms`) for Phase D live routing (additive only) |
+| 0012 | `0012_task_gate.sql` | `messages.gate_status/gate_reason/gate_decision_id/gate_updated_at` + partial index for Phase E task gate (additive only) |
 
 ## Rollback
 

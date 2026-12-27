@@ -29,7 +29,7 @@ export interface NeedsOption {
   option?: string;
 }
 
-export type NeedsKind = 'approval_request' | 'discuss' | 'ack_cant' | 'stale_working' | 'ask' | 'agent_stale';
+export type NeedsKind = 'approval_request' | 'discuss' | 'ack_cant' | 'stale_working' | 'ask' | 'agent_stale' | 'gate';
 
 export interface NeedsItem {
   item_key: string;
