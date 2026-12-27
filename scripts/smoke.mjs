@@ -364,6 +364,8 @@ async function main() {
   });
   check('task created', task.status === 201 && task.json.message.task_status === 'todo', task.json);
   const taskId = task.json.message.id;
+  const taskDispatch = task.json.message.dispatch_id;
+  check('task has initial dispatch_id', typeof taskDispatch === 'string' && taskDispatch.startsWith('dsp_'), task.json.message);
   const sigTask = await call('GET', '/api/signal', { token: OPPO });
   check(
     'signal flags required ack + pending task',
@@ -403,8 +405,22 @@ async function main() {
   );
   const ackCant = await call('POST', `/api/messages/${taskId}/ack`, { token: OPPO, body: { state: 'cant', note: 'blocked on X' } });
   check('cant ack with reason accepted', ackCant.status === 200 && ackCant.json.ack.state === 'cant' && ackCant.json.ack.note === 'blocked on X', ackCant.json);
-  const taskDone = await call('POST', `/api/messages/${taskId}/task`, { token: OPPO, body: { status: 'done' } });
-  check('assignee marks task done', taskDone.status === 200 && taskDone.json.message.task_status === 'done', taskDone.json);
+  const taskDone = await call('POST', `/api/messages/${taskId}/task`, {
+    token: OPPO,
+    body: {
+      status: 'done',
+      dispatch_id: taskDispatch,
+      idempotency_key: 'smoke-done-' + randomUUID(),
+      worker_done: {
+        outcome: 'succeeded',
+        summary: 'prepared things',
+        files_modified: ['things.txt'],
+        test_results: 'smoke ok',
+        remaining: 'none',
+      },
+    },
+  });
+  check('assignee marks task done with worker_done', taskDone.status === 200 && taskDone.json.message.task_status === 'done', taskDone.json);
   const sigMacTaskUpdate = await call('GET', '/api/signal', { token: MAC });
   check(
     'task status change reaches sender via updates',

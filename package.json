@@ -10,8 +10,14 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "smoke": "node scripts/smoke.mjs",
+    "smoke:p0": "node scripts/smoke-p0.mjs",
+    "smoke:runtime": "node scripts/smoke-runtime.mjs",
+    "preflight": "node scripts/preflight.mjs --remote",
+    "preflight:local": "node scripts/preflight.mjs --local",
     "db:init": "wrangler d1 execute muse-bus --remote --file=./schema.sql",
-    "db:init:local": "wrangler d1 execute muse-bus --local --file=./schema.sql"
+    "db:init:local": "wrangler d1 execute muse-bus --local --file=./schema.sql",
+    "db:migrate": "wrangler d1 execute muse-bus --remote --file=./migrations/0008_runtime_p0.sql",
+    "db:migrate:local": "wrangler d1 execute muse-bus --local --file=./migrations/0008_runtime_p0.sql"
   },
   "engines": {
     "node": ">=18"

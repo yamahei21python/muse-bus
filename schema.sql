@@ -55,6 +55,15 @@ CREATE TABLE IF NOT EXISTS messages (
   approval_decided_by TEXT,
   approval_decided_at TEXT,
   approval_note TEXT,
+  ask_status TEXT CHECK (ask_status IS NULL OR ask_status IN ('pending', 'answered')),
+  ask_answer TEXT,
+  ask_answer_key TEXT,
+  ask_answered_by TEXT,
+  ask_answered_at TEXT,
+  reply_policy TEXT CHECK (reply_policy IS NULL OR reply_policy IN ('required', 'optional', 'none')),
+  superseded_by TEXT,
+  pinned_at TEXT,
+  pinned_by TEXT,
   idempotency_key TEXT NOT NULL,
   meta TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
@@ -74,6 +83,7 @@ CREATE TABLE IF NOT EXISTS acks (
   agent_id TEXT NOT NULL REFERENCES agents(id),
   state TEXT NOT NULL CHECK (state IN ('working', 'cant', 'no_reply')),
   note TEXT NOT NULL DEFAULT '',
+  dispatch_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (message_id, agent_id)
@@ -138,6 +148,7 @@ CREATE TABLE IF NOT EXISTS agent_events (
   agent_id TEXT NOT NULL REFERENCES agents(id),
   message_id TEXT NOT NULL REFERENCES messages(id),
   reason TEXT NOT NULL,
+  importance TEXT NOT NULL DEFAULT 'normal',
   created_at TEXT NOT NULL
 );
 
@@ -188,6 +199,82 @@ CREATE TABLE IF NOT EXISTS routing_decisions (
   context_from_seq INTEGER,
   context_to_seq INTEGER,
   created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_dispatches (
+  dispatch_id TEXT PRIMARY KEY,
+  message_id TEXT NOT NULL REFERENCES messages(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'settled', 'ended', 'destroyed', 'stale')),
+  termination TEXT CHECK (termination IS NULL OR termination IN ('settled', 'ended', 'destroyed')),
+  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('succeeded', 'failed', 'blocked')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  ended_at TEXT,
+  idempotency_key TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_task_dispatches_message ON task_dispatches (message_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_dispatches_active ON task_dispatches (message_id) WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_dispatches_idem ON task_dispatches (message_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS message_resolutions (
+  item_key TEXT PRIMARY KEY,
+  message_id TEXT NOT NULL REFERENCES messages(id),
+  kind TEXT NOT NULL,
+  resolved_by TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  resolved_at TEXT NOT NULL,
+  idempotency_key TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_message_resolutions_message ON message_resolutions (message_id);
+
+CREATE TABLE IF NOT EXISTS message_claims (
+  message_id TEXT PRIMARY KEY REFERENCES messages(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  claim_token TEXT NOT NULL,
+  claimed_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  idempotency_key TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_message_claims_expires ON message_claims (expires_at);
+
+CREATE TABLE IF NOT EXISTS wake_log (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  reason TEXT NOT NULL,
+  message_id TEXT,
+  message_seq INTEGER,
+  signal_key TEXT,
+  details TEXT NOT NULL DEFAULT '{}',
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wake_log_agent_seq ON wake_log (agent_id, seq);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id TEXT PRIMARY KEY,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  created_by TEXT NOT NULL DEFAULT 'owner',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS owner_notification_state (
+  item_key TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  channel TEXT,
+  notified_at TEXT NOT NULL,
+  delivery TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS agent_resolutions (
+  agent_id TEXT PRIMARY KEY REFERENCES agents(id),
+  item_key TEXT NOT NULL,
+  resolved_by TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  resolved_at TEXT NOT NULL
 );
 
 -- Full-text search (body only; message_id maps to messages.id)

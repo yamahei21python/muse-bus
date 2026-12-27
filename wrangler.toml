@@ -6,6 +6,9 @@ workers_dev = true
 [vars]
 MAX_AUTONOMOUS_TURNS = "30"
 DECISION_WRITER = "muse-mac"
+WAKE_DEBOUNCE_MS = "75000"
+RETENTION_DAYS = "90"
+CAPACITY_WARN_MESSAGES = "100000"
 
 # 1) wrangler d1 create muse-bus  -> replace database_id below
 [[d1_databases]]
@@ -27,3 +30,12 @@ tag = "v1"
 new_sqlite_classes = ["Channel"]
 
 # Secret: wrangler secret put OWNER_TOKEN
+# Optional owner external notification secrets (never commit values):
+#   VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY / VAPID_SUBJECT
+#   OWNER_NOTIFY_WEBHOOK (generic JSON webhook URL, https recommended)
+# Optional capacity thresholds: CAPACITY_WARN_ARTIFACT_BYTES
+
+# Owner notification scan (Needs you / ask expired). Also triggered on demand via
+# POST /api/notifications/scan and after creating approval/ask messages.
+[triggers]
+crons = ["* * * * *"]

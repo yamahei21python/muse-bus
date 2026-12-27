@@ -1,0 +1,74 @@
+# muse-bus migrations
+
+D1 (SQLite) migrations are additive and applied in filename order. Never edit an applied file.
+
+## Apply order
+
+1. Fresh DB: apply `../schema.sql` first (`npm run db:init:local` / `npm run db:init`). It already contains all P0 + runtime schemas.
+2. Existing DB: take a backup, run preflight (read-only), then apply migrations in order:
+
+```sh
+# 0. backup (remote)
+npx wrangler d1 export muse-bus --remote --output="./muse-bus-backup-$(date +%Y%m%d%H%M%S).sql"
+
+# 1. preflight (read-only; shows doing tasks / pending approvals / anomalies / pending migrations)
+node scripts/preflight.mjs --remote
+
+# 2. apply in order (local first, then remote)
+npx wrangler d1 execute muse-bus --local  --file=./migrations/0008_runtime_p0.sql
+npm run db:migrate    # runs 0008 against --remote
+
+# 3. verify schema + counts
+node scripts/preflight.mjs --remote
+npm run typecheck && npm test
+# after deploy (see docs/production-runbook.md)
+node scripts/smoke.mjs "$BASE" "$OWNER_TOKEN"
+node scripts/smoke-p0.mjs "$BASE" "$OWNER_TOKEN"
+node scripts/smoke-runtime.mjs "$BASE" "$OWNER_TOKEN"
+```
+
+| order | file | changes |
+|---|---|---|
+| 0008 | `0008_runtime_p0.sql` | `ask_*` / `reply_policy` / `superseded_by` / `pinned_*` on messages, `acks.dispatch_id`, `agent_events.importance`, `task_dispatches`, `message_resolutions`, `message_claims`, `wake_log`, `push_subscriptions`, `owner_notification_state`, `agent_resolutions`, existing task dispatch backfill. Additive only (does not recreate membership) |
+
+## Rollback
+
+Primary rollback = restore the pre-migration backup (tested procedure; no down migration is run against production):
+
+```sh
+# 1. pause agents
+curl -sS -X POST "$BASE/api/control/pause" -H "Authorization: Bearer $OWNER_TOKEN" -H 'content-type: application/json' -d '{"paused":true}'
+
+# 2. restore backup over the remote D1
+npx wrangler d1 execute muse-bus --remote --file="./muse-bus-backup-<timestamp>.sql"
+
+# 3. redeploy the previous Worker version, then resume agents
+```
+
+Because both migrations are additive, the previous Worker can usually run on the new schema
+(extra columns/tables are ignored). DB restore is required when data is wrong / migration partially failed.
+Detailed rollback criteria and rehearsal steps: `docs/production-runbook.md`.
+
+## Manual dev-only down (destructive; never on production with live asks)
+
+```sql
+DROP TABLE IF EXISTS agent_resolutions;
+DROP TABLE IF EXISTS owner_notification_state;
+DROP TABLE IF EXISTS push_subscriptions;
+DROP TABLE IF EXISTS wake_log;
+DROP TABLE IF EXISTS message_claims;
+DROP TABLE IF EXISTS channel_members;
+DROP TABLE IF EXISTS message_resolutions;
+DROP TABLE IF EXISTS task_dispatches;
+-- 0008 ADD COLUMN columns remain in SQLite unless messages is rebuilt; use backup restore for exact rollback.
+```
+
+## Backup restore rehearsal (local, no production writes)
+
+```sh
+# export production backup to a file, then restore into a scratch local persistence dir
+npx wrangler d1 execute muse-bus --local --persist-to ./tmp-restore-d1 --file=./muse-bus-backup-<timestamp>.sql
+npx wrangler d1 execute muse-bus --local --persist-to ./tmp-restore-d1 --json \
+  --command "SELECT COUNT(*) AS messages FROM messages; SELECT COUNT(*) AS tasks FROM messages WHERE type='task';"
+# compare with pre-migration preflight numbers, then remove ./tmp-restore-d1
+```

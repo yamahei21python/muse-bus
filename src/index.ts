@@ -11,6 +11,8 @@ import {
 import * as db from './db';
 import type { AckRow, ArtifactRow, Env, MessageRow } from './types';
 import {
+  API_VERSION,
+  CAPABILITIES,
   advanceCursor,
   buildFtsQuery,
   canAccessChannel,
@@ -19,18 +21,29 @@ import {
   canWorkTask,
   computeGraceMs,
   computeSilentDeath,
+  defaultReplyPolicy,
   effectiveChannelAccess,
   isArchiveProtectedChannel,
   isChannelArchived,
+  isValidIdempotencyKey,
   parseExportFormat,
   updateMaxLagMs,
   validateAckInput,
+  validateAskAnswerInput,
   validateAssignInput,
   validateChannelCreateInput,
+  validateClaimInput,
+  validateDispatchTerminationInput,
   validateMemberInput,
   validateMessageInput,
   validateTaskStatusInput,
+  validateWakeLogInput,
+  validateWorkerDone,
 } from './validate';
+import { computeWakeDecision } from './wake';
+import * as notify from './notify';
+import { manifestJson, serviceWorkerJs } from './pwa';
+import { webPushConfigured } from './webpush';
 import { renderAppHtml } from './web';
 import { buildPeerStatusView } from './peers';
 import { buildChannelExportJson, buildChannelExportMarkdown } from './export';
@@ -183,6 +196,15 @@ async function publishMessageUpdate(env: Env, messageId: string): Promise<void> 
   await publish(env, row.channel_id, { kind: 'message_update', message });
 }
 
+function pickIdempotencyKey(request: Request, body: Record<string, unknown>): string | null {
+  const raw = body.idempotency_key !== undefined ? body.idempotency_key : request.headers.get('Idempotency-Key');
+  return typeof raw === 'string' && raw.length > 0 ? raw : null;
+}
+
+function canManageTaskDispatch(auth: Auth, msg: MessageRow): boolean {
+  return auth.kind === 'owner' || (auth.kind === 'agent' && msg.assignee_id === auth.actor);
+}
+
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     try {
@@ -199,6 +221,13 @@ export default {
       }
       return fail('internal_error', 'internal server error', 500);
     }
+  },
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(
+      notify.maybeNotifyOwner(env, Date.now()).catch((err) => {
+        console.error('owner notify scan failed', err instanceof Error ? err.message : String(err));
+      }),
+    );
   },
 } satisfies ExportedHandler<Env>;
 
@@ -223,6 +252,16 @@ async function route(request: Request, env: Env): Promise<Response> {
         'content-security-policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
         'x-content-type-options': 'nosniff',
       },
+    });
+  }
+  if (method === 'GET' && path === '/sw.js') {
+    return new Response(serviceWorkerJs(), {
+      headers: { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  }
+  if (method === 'GET' && path === '/manifest.webmanifest') {
+    return new Response(manifestJson(), {
+      headers: { 'content-type': 'application/manifest+json; charset=utf-8', 'cache-control': 'no-store' },
     });
   }
 
@@ -266,7 +305,6 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (action === 'unarchive' && method === 'POST') return archiveChannelRoute(env, auth, channelId, false);
     if (action === 'export' && method === 'GET') return exportChannelRoute(env, url, auth, channelId);
   }
-
   // --- agents / setup (owner only) ---
   if (path === '/api/setup' && method === 'POST') {
     if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
@@ -316,24 +354,124 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
     const limit = clampInt(parseNonNegInt(url.searchParams.get('limit'), 100), 1, 500, 100);
     const rows = await env.DB.prepare('SELECT * FROM audit_log ORDER BY seq DESC LIMIT ?').bind(limit).all();
+    return json({ ok: true, entries: serializeAuditRows(rows.results) });
+  }
+  if (path === '/api/audit/me' && method === 'GET') {
+    const limit = clampInt(parseNonNegInt(url.searchParams.get('limit'), 100), 1, 500, 100);
+    const actor = auth.kind === 'agent' ? auth.actor : 'owner';
+    const rows = await env.DB
+      .prepare('SELECT * FROM audit_log WHERE actor = ? ORDER BY seq DESC LIMIT ?')
+      .bind(actor, limit)
+      .all();
+    return json({ ok: true, actor, entries: serializeAuditRows(rows.results) });
+  }
+  if (path === '/api/working' && method === 'GET') {
+    const inv = await db.getWorkingInventory(env.DB, Date.now());
+    if (auth.kind === 'owner') return json({ ok: true, items: inv });
+    return json({ ok: true, items: inv.filter((i) => i.assignee_id === auth.actor) });
+  }
+  if (path === '/api/metrics' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return metricsRoute(env);
+  }
+  if (path === '/api/capacity' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return capacityRoute(env);
+  }
+  if (path === '/api/push/public-key' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
     return json({
       ok: true,
-      entries: rows.results.map((r) => {
-        const row = r as Record<string, unknown>;
-        let detail: unknown = {};
-        try {
-          detail = JSON.parse(String(row.detail ?? '{}'));
-        } catch {
-          detail = {};
-        }
-        return { seq: row.seq, at: row.at, actor: row.actor, action: row.action, detail };
-      }),
+      configured: webPushConfigured(env),
+      public_key: env.VAPID_PUBLIC_KEY || null,
+      subject: env.VAPID_SUBJECT || null,
     });
+  }
+  if (path === '/api/push/subscribe' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return pushSubscribeRoute(request, env);
+  }
+  if (path === '/api/push/unsubscribe' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return pushUnsubscribeRoute(request, env);
+  }
+  if (path === '/api/notifications/status' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    const subs = await db.listActivePushSubscriptions(env.DB);
+    const recent = await db.listRecentOwnerNotifications(env.DB, 20);
+    return json({
+      ok: true,
+      configured: notify.deliveryConfigured(env),
+      vapid_configured: webPushConfigured(env),
+      webhook_configured: !!(env.OWNER_NOTIFY_WEBHOOK && /^https?:\/\//.test(env.OWNER_NOTIFY_WEBHOOK)),
+      active_subscriptions: subs.length,
+      recent: recent.map((r) => ({
+        item_key: r.item_key,
+        kind: r.kind,
+        channel: r.channel,
+        notified_at: r.notified_at,
+        delivery: safeJsonParse(r.delivery),
+      })),
+    });
+  }
+  if (path === '/api/notifications/scan' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    const res = await notify.maybeNotifyOwner(env, Date.now());
+    return json({ ok: true, ...res });
+  }
+  if (path === '/api/notifications/test' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    const payload = {
+      title: 'muse-bus test通知',
+      body: '外部通知の経路テスト',
+      tag: 'muse-bus-test',
+      url: '/app',
+      data: { kind: 'test' },
+    };
+    const delivery = await notify.deliverOwnerNotification(env, payload);
+    return json({ ok: true, configured: notify.deliveryConfigured(env), delivery });
   }
 
   // --- messages ---
   if (path === '/api/messages' && method === 'GET') return listMessagesRoute(env, url, auth);
   if (path === '/api/messages' && method === 'POST') return createMessageRoute(request, env, auth);
+  if ((path === '/api/messages/by-ref' || path === '/api/resolve-ref') && method === 'GET') {
+    return resolveRefRoute(env, url, auth);
+  }
+  if (path === '/api/pins' && method === 'GET') {
+    const channel = url.searchParams.get('channel');
+    if (channel && !CHANNEL_ID_RE.test(channel)) return fail('invalid_channel_id', 'bad channel id', 400);
+    if (channel) {
+      const ch = await db.getChannel(env.DB, channel);
+      if (!ch) return fail('channel_not_found', `channel ${channel} not found`, 404);
+      if (!(await db.canAccessChannel(env.DB, ch, { isOwner: auth.kind === 'owner', agentId: auth.kind === 'agent' ? auth.actor : null }))) {
+        return fail('channel_forbidden', 'not a member of this private channel', 403);
+      }
+    }
+    const rows = await db.listMessages(env.DB, { channelId: channel || undefined, pinnedOnly: true, limit: 200 });
+    return json({ ok: true, messages: await withAcks(env, rows) });
+  }
+  if (path === '/api/inbox' && method === 'POST') return inboxRoute(request, env, auth);
+  if (path === '/api/wake' && method === 'POST') return wakeRoute(request, env, auth);
+  if (path === '/api/wake-log' && method === 'GET') return wakeLogRoute(env, url, auth);
+
+  const claimMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})\/claim$/.exec(path);
+  if (claimMatch) {
+    if (method === 'POST') return claimRoute(request, env, auth, claimMatch[1]);
+    if (method === 'GET') return claimStatusRoute(env, auth, claimMatch[1]);
+    if (method === 'DELETE') return claimReleaseRoute(request, env, auth, claimMatch[1]);
+  }
+  const claimReleaseMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})\/claim\/release$/.exec(path);
+  if (claimReleaseMatch && method === 'POST') return claimReleaseRoute(request, env, auth, claimReleaseMatch[1]);
+  const assignMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})\/assign$/.exec(path);
+  if (assignMatch && method === 'POST') return assignRoute(request, env, auth, assignMatch[1]);
+  const supersedeMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})\/supersede$/.exec(path);
+  if (supersedeMatch && method === 'POST') return supersedeRoute(request, env, auth, supersedeMatch[1]);
+  const pinMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})\/pin$/.exec(path);
+  if (pinMatch) {
+    if (method === 'POST') return pinRoute(request, env, auth, pinMatch[1], true);
+    if (method === 'DELETE') return pinRoute(request, env, auth, pinMatch[1], false);
+  }
 
   const msgMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})(?:\/(ack|task|assign|copied|promote|routing|routing-context))?$/.exec(path);
   if (msgMatch) {
@@ -372,6 +510,47 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === '/api/heartbeat' && method === 'POST') return heartbeatRoute(request, env, auth);
   if (path === '/api/events' && method === 'GET') return eventsRoute(env, url, auth);
   if (path === '/api/events/seen' && method === 'POST') return eventsSeenRoute(request, env, auth);
+
+  // --- control tower (Needs you / channel states, owner only) ---
+  if (path === '/api/needs-you' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return needsYouRoute(env);
+  }
+  if (path === '/api/needs/resolve' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return needsResolveRoute(request, env);
+  }
+  if (path === '/api/channel-states' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return channelStatesRoute(env);
+  }
+  const channelReadMatch = /^\/api\/channels\/([a-z0-9][a-z0-9_-]{0,40})\/read$/.exec(path);
+  if (channelReadMatch && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return channelReadRoute(request, env, channelReadMatch[1]);
+  }
+
+  // --- ask answer / dispatch fencing / owner resolve ---
+  const askAnswerMatch =
+    /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})\/ask\/answer$/.exec(path) ??
+    /^\/api\/asks\/([A-Za-z0-9_:-]{8,80})\/answer$/.exec(path);
+  if (askAnswerMatch && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'ask answers require owner auth', 403);
+    return askAnswerRoute(request, env, askAnswerMatch[1]);
+  }
+  const dispatchTerminateMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})\/dispatch\/terminate$/.exec(path);
+  if (dispatchTerminateMatch && method === 'POST') {
+    return dispatchTerminateRoute(request, env, auth, dispatchTerminateMatch[1]);
+  }
+  const dispatchRotateMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})\/dispatch$/.exec(path);
+  if (dispatchRotateMatch && method === 'POST') {
+    return dispatchRotateRoute(request, env, auth, dispatchRotateMatch[1]);
+  }
+  const msgResolveMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})\/resolve$/.exec(path);
+  if (msgResolveMatch && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return messageResolveRoute(request, env, msgResolveMatch[1]);
+  }
 
   // --- approvals (owner) ---
   if (path === '/api/approvals' && method === 'GET') {
@@ -783,9 +962,11 @@ async function ownerStatusRoute(env: Env): Promise<Response> {
     `SELECT m.id, m.channel_id, m.channel_seq, m.sender_id, m.body, m.priority, m.created_at, m.thread_id
      FROM messages m JOIN channels c ON c.id = m.channel_id
      WHERE m.type = 'approval_request' AND m.approval_status = 'pending' AND m.deleted_at IS NULL
-       AND c.archived_at IS NULL
+       AND m.superseded_by IS NULL AND c.archived_at IS NULL
      ORDER BY m.seq DESC LIMIT 20`,
   ).all();
+  const tower = await db.getControlTowerSnapshot(env.DB, nowMs);
+  const working = await db.getWorkingInventory(env.DB, nowMs);
 
   // Read receipts for the owner UI: per-agent channel cursors (last_read_seq).
   const cursors = await db.listAllCursors(env.DB);
@@ -807,7 +988,17 @@ async function ownerStatusRoute(env: Env): Promise<Response> {
     channels,
     cursors,
     pending_approvals: pending.results,
-    counts: { pending_approvals: pending.results.length },
+    needs_you: tower.needs,
+    waiting: tower.waiting,
+    channel_states: tower.channels,
+    working_inventory: working,
+    counts: {
+      pending_approvals: pending.results.length,
+      needs_you: tower.counts.needs,
+      waiting: tower.counts.waiting,
+      working_open: working.length,
+      working_stale: working.filter((w) => w.stale).length,
+    },
   });
 }
 
@@ -823,12 +1014,20 @@ async function listMessagesRoute(env: Env, url: URL, auth: Auth): Promise<Respon
   const type = url.searchParams.get('type');
   const tail = url.searchParams.get('tail') === '1' || url.searchParams.get('tail') === 'true';
   const afterSeq = parseNonNegInt(url.searchParams.get('after_seq'), 0);
+  const beforeRaw = url.searchParams.get('before_seq');
+  const beforeSeq = beforeRaw !== null ? parseNonNegInt(beforeRaw, 0) : undefined;
+  const pinnedOnly = url.searchParams.get('pinned') === '1' || url.searchParams.get('pinned') === 'true';
 
   if (unread) {
     if (auth.kind !== 'agent') return fail('agent_only', 'unread=1 uses the agent cursor', 403);
     let channelId: string | undefined;
     if (channel) {
       if (!CHANNEL_ID_RE.test(channel)) return fail('invalid_channel_id', 'bad channel id', 400);
+      const ch = await db.getChannel(env.DB, channel);
+      if (!ch) return fail('channel_not_found', `channel ${channel} not found`, 404);
+      if (!(await db.canAccessChannel(env.DB, ch, { isOwner: false, agentId: auth.actor }))) {
+        return fail('channel_forbidden', 'not a member of this private channel', 403);
+      }
       channelId = channel;
     }
     const rows = await db.listUnreadMessages(env.DB, auth.actor, { channelId, limit });
@@ -866,7 +1065,12 @@ async function listMessagesRoute(env: Env, url: URL, auth: Auth): Promise<Respon
   if (!channel || !CHANNEL_ID_RE.test(channel)) {
     return fail('channel_required', 'channel query parameter is required', 400);
   }
-  if (type && !['notify', 'discuss', 'task', 'artifact', 'approval_request', 'decision'].includes(type)) {
+  const ch = await db.getChannel(env.DB, channel);
+  if (!ch) return fail('channel_not_found', `channel ${channel} not found`, 404);
+  if (!(await db.canAccessChannel(env.DB, ch, { isOwner: auth.kind === 'owner', agentId: auth.kind === 'agent' ? auth.actor : null }))) {
+    return fail('channel_forbidden', 'not a member of this private channel', 403);
+  }
+  if (type && !['notify', 'discuss', 'task', 'artifact', 'approval_request', 'decision', 'ask'].includes(type)) {
     return fail('invalid_type', 'bad type filter', 400);
   }
   const deniedList = await messageChannelAccessError(env, auth, channel);
@@ -874,9 +1078,11 @@ async function listMessagesRoute(env: Env, url: URL, auth: Auth): Promise<Respon
   const rows = await db.listMessages(env.DB, {
     channelId: channel,
     afterSeq,
+    beforeSeq,
     limit,
     type: type ?? undefined,
     tail,
+    pinnedOnly,
   });
   return json({ ok: true, messages: await withAcks(env, rows) });
 }
@@ -958,6 +1164,13 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
   const meta: Record<string, unknown> = { ...input.meta };
   let approvalStatus: string | null = null;
   if (input.type === 'approval_request') approvalStatus = 'pending';
+  let askStatus: string | null = null;
+  if (input.type === 'ask') askStatus = 'pending';
+  const initialDispatchId = input.type === 'task' ? db.newId('dsp') : null;
+  if (initialDispatchId) {
+    meta.dispatch_id = initialDispatchId;
+    meta.dispatch_status = 'active';
+  }
 
   if (input.type === 'artifact' && input.artifact_ref) {
     const art = await db.findArtifact(env.DB, input.channel_id, input.artifact_ref.name, input.artifact_ref.version);
@@ -1013,13 +1226,15 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     id,
     channel_id: input.channel_id,
     sender_id: auth.actor,
-    type: input.type,
+    type: input.type === 'ask' ? 'discuss' : input.type,
     priority: input.priority,
     thread_id: threadRoot,
     body: bodyText,
     assignee_id: input.assignee_id,
     task_status: input.task_status,
     approval_status: approvalStatus,
+    ask_status: askStatus,
+    reply_policy: input.reply_policy,
     idempotency_key: input.idempotency_key,
     meta: JSON.stringify(meta),
     created_at: now,
@@ -1041,17 +1256,35 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
       now,
     );
   }
+  if (input.type === 'task' && initialDispatchId) {
+    await db.insertInitialDispatch(env.DB, {
+      dispatchId: initialDispatchId,
+      messageId: result.row.id,
+      agentId: input.assignee_id || auth.actor,
+      now,
+    });
+  }
 
   await db.audit(
     env.DB,
     auth.actor,
     'message.create',
-    { id: result.row.id, type: result.row.type, channel_id: result.row.channel_id, seq: result.row.seq },
+    { id: result.row.id, type: input.type, channel_id: result.row.channel_id, seq: result.row.seq },
     now,
   );
   await db.bumpChannelAudience(env.DB, channel, auth.actor, now);
   const message = db.serializeMessage(result.row, []);
   await publish(env, result.row.channel_id, { kind: 'message', message });
+  if (
+    notify.deliveryConfigured(env) &&
+    (input.type === 'approval_request' || input.type === 'ask' || (input.type === 'discuss' && input.assignee_id === 'owner'))
+  ) {
+    try {
+      await notify.maybeNotifyOwner(env, Date.now());
+    } catch (err) {
+      console.error('owner notify failed', err instanceof Error ? err.message : String(err));
+    }
+  }
   return json({ ok: true, message, deduplicated: false }, 201);
 }
 
@@ -1076,6 +1309,9 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
   ) {
     return fail('task_ack_assignee_only', 'only the assignee can ack a task; others read/discuss only', 403);
   }
+  if (db.isAskRow(msg) && msg.assignee_id === 'owner') {
+    return fail('ask_owner_only', 'asks are answered by the owner', 403);
+  }
   if (msg.type === 'notify' && msg.assignee_id && msg.assignee_id !== auth.actor) {
     return fail('notify_ack_assignee_only', 'only the notified agent can ack a notify', 403);
   }
@@ -1083,11 +1319,17 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
   const now = db.nowIso();
   const prev = await db.getAck(env.DB, messageId, auth.actor);
   const changed = !prev || prev.state !== validated.value.state || prev.note !== validated.value.note;
+  let ackDispatchId: string | null = prev?.dispatch_id ?? null;
+  if (msg.type === 'task' && validated.value.state === 'working') {
+    const active = await db.getActiveDispatch(env.DB, messageId);
+    if (active) ackDispatchId = active.dispatch_id;
+  }
   await db.upsertAck(env.DB, {
     messageId,
     agentId: auth.actor,
     state: validated.value.state,
     note: validated.value.note,
+    dispatchId: ackDispatchId,
     createdAt: prev?.created_at ?? now,
     now,
   });
@@ -1098,8 +1340,8 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
   }
 
   if (changed && msg.sender_id !== auth.actor) {
-    await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'ack', now);
-    await db.bumpAgentVersions(env.DB, [msg.sender_id], now);
+    // ack-only updates are low importance: badge only, never wake the sender.
+    await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'ack', now, 'low');
   }
 
   await db.audit(env.DB, auth.actor, 'message.ack', { id: messageId, state: validated.value.state }, now);
@@ -1291,9 +1533,145 @@ async function taskRoute(request: Request, env: Env, auth: Auth, messageId: stri
   }
 
   const now = db.nowIso();
+
+  let compatWarning: string | null = null;
+
+  if (validated.value === 'done') {
+    const hasWorkerDone = body.worker_done !== undefined && body.worker_done !== null;
+    const hasDispatchField = body.dispatch_id !== undefined && body.dispatch_id !== null && body.dispatch_id !== '';
+    const legacyCompat = !hasWorkerDone && !hasDispatchField;
+    let dispatchId = '';
+    let wdValue: Record<string, unknown> & { outcome: 'succeeded' | 'failed' | 'blocked' };
+
+    if (legacyCompat) {
+      // Transitional compatibility for old CLIs: accept bare `{status:'done'}` with a warning.
+      let active = await db.getActiveDispatch(env.DB, messageId);
+      if (!active && msg.task_status !== 'done') {
+        const lazyId = db.newId('dsp');
+        await db.insertInitialDispatch(env.DB, {
+          dispatchId: lazyId,
+          messageId,
+          agentId: msg.assignee_id || auth.actor,
+          now,
+        });
+        active = await db.getActiveDispatch(env.DB, messageId);
+        dispatchId = active?.dispatch_id ?? lazyId;
+      } else {
+        dispatchId = active?.dispatch_id ?? '';
+      }
+      if (!dispatchId) {
+        return fail('already_settled', 'task is already completed', 409);
+      }
+      compatWarning = 'legacy_task_done_accepted: worker_done/dispatch_id omitted; accepted with warning during migration';
+      wdValue = {
+        outcome: 'succeeded',
+        summary: 'legacy task done (compat path)',
+        files_modified: [],
+        commit: null,
+        pr: null,
+        test_results: 'legacy client: not provided',
+        remaining: 'legacy compat: worker_done omitted',
+        legacy_compat: true,
+      };
+    } else {
+      // Strict path: task completion requires structured worker_done evidence (400 when fields are missing).
+      const wd = validateWorkerDone(body.worker_done);
+      if (!wd.ok) {
+        return fail('validation_failed', 'worker_done is required to complete a task', 400, { errors: wd.errors });
+      }
+      dispatchId = typeof body.dispatch_id === 'string' ? body.dispatch_id.trim() : '';
+      if (!dispatchId) {
+        return fail('validation_failed', 'dispatch_id is required to complete a task', 400, {
+          errors: ['dispatch_id_required'],
+        });
+      }
+      if (!/^[A-Za-z0-9_:-]{1,80}$/.test(dispatchId)) {
+        return fail('validation_failed', 'invalid dispatch_id', 400, { errors: ['invalid_dispatch_id'] });
+      }
+      wdValue = wd.value as unknown as Record<string, unknown> & { outcome: 'succeeded' | 'failed' | 'blocked' };
+    }
+
+    const keyRaw = pickIdempotencyKey(request, body);
+    if (keyRaw !== null && !isValidIdempotencyKey(keyRaw)) {
+      return fail('validation_failed', 'invalid idempotency_key', 400, { errors: ['invalid_idempotency_key'] });
+    }
+    const idempotencyKey = keyRaw ?? `worker_done:${dispatchId}`;
+
+    const dispatchRow = await db.getDispatch(env.DB, dispatchId);
+    if (dispatchRow && dispatchRow.message_id !== messageId) {
+      return fail('stale_dispatch', 'dispatch_id does not belong to this task', 409);
+    }
+    if (msg.task_status === 'done' || (dispatchRow && dispatchRow.status === 'settled')) {
+      if (dispatchRow && dispatchRow.status === 'settled' && dispatchRow.idempotency_key === idempotencyKey) {
+        return json({
+          ok: true,
+          message: await loadSerializedMessage(env, messageId),
+          deduplicated: true,
+          warnings: compatWarning ? [compatWarning] : [],
+        });
+      }
+      return fail('already_settled', 'task is already completed', 409);
+    }
+
+    const active = await db.getActiveDispatch(env.DB, messageId);
+    if (!active || active.dispatch_id !== dispatchId) {
+      // Fencing: reject stale attempts without touching task state.
+      return fail('stale_dispatch', 'dispatch_id is stale or not the active dispatch; task state unchanged', 409, {
+        active_dispatch_id: active?.dispatch_id ?? null,
+      });
+    }
+
+    const meta = db.parseMeta(msg.meta);
+    meta.dispatch_id = dispatchId;
+    meta.dispatch_status = 'settled';
+    meta.worker_done = { ...wdValue, dispatch_id: dispatchId };
+    const settled = await db.completeTaskWithWorkerDone(env.DB, {
+      messageId,
+      dispatchId,
+      idempotencyKey,
+      outcome: wdValue.outcome,
+      meta,
+      now,
+    });
+    if (!settled) {
+      return fail('stale_dispatch', 'dispatch_id became stale; task state unchanged', 409);
+    }
+    if (msg.sender_id !== auth.actor) {
+      await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'task', now, 'high');
+    }
+    const workingAck = msg.assignee_id ? await db.getAck(env.DB, messageId, msg.assignee_id) : null;
+    await db.audit(
+      env.DB,
+      auth.actor,
+      'message.task',
+      {
+        id: messageId,
+        status: 'done',
+        dispatch_id: dispatchId,
+        outcome: wdValue.outcome,
+        legacy_compat: legacyCompat,
+        working_ack_state: workingAck?.state ?? null,
+        working_ack_dispatch_id: workingAck?.dispatch_id ?? null,
+      },
+      now,
+    );
+    await publishMessageUpdate(env, messageId);
+    const resp = json(
+      {
+        ok: true,
+        message: await loadSerializedMessage(env, messageId),
+        deduplicated: false,
+        warnings: compatWarning ? [compatWarning] : [],
+      },
+      200,
+      compatWarning ? { 'x-muse-warning': 'legacy_task_done_accepted' } : undefined,
+    );
+    return resp;
+  }
+
   await db.updateTaskStatus(env.DB, messageId, validated.value);
   if (msg.sender_id !== auth.actor) {
-    await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'task', now);
+    await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'task', now, 'normal');
   }
   await db.bumpAgentVersions(env.DB, [msg.sender_id, msg.assignee_id].filter((id) => id !== auth.actor), now);
   await db.audit(env.DB, auth.actor, 'message.task', { id: messageId, status: validated.value }, now);
@@ -1339,9 +1717,22 @@ async function assignRoute(request: Request, env: Env, auth: Auth, messageId: st
     return fail('assignee_not_member', `assignee ${validated.value.assignee_id} is not a member of invite channel ${channel.id}`, 400);
   }
 
+  if (msg.task_status === 'done') return fail('task_already_done', 'cannot reassign a completed task', 409);
   const now = db.nowIso();
   const previous = msg.assignee_id;
+  const newDispatchId = db.newId('dsp');
+  await db.rotateDispatch(env.DB, {
+    messageId,
+    agentId: validated.value.assignee_id,
+    newDispatchId,
+    idempotencyKey: `assign:${messageId}:${newDispatchId}`,
+    now,
+  });
   await db.updateTaskAssignee(env.DB, messageId, validated.value.assignee_id);
+  const assignMeta = db.parseMeta(msg.meta);
+  assignMeta.dispatch_id = newDispatchId;
+  assignMeta.dispatch_status = 'active';
+  await db.updateMessageMeta(env.DB, messageId, assignMeta);
   if (validated.value.assignee_id !== auth.actor) {
     await db.addAgentEvent(env.DB, validated.value.assignee_id, messageId, 'assigned', now);
   }
@@ -1355,7 +1746,380 @@ async function assignRoute(request: Request, env: Env, auth: Auth, messageId: st
   );
   await db.audit(env.DB, auth.actor, 'message.assign', { id: messageId, from: previous, to: validated.value.assignee_id }, now);
   await publishMessageUpdate(env, messageId);
-  return json({ ok: true, message: await loadSerializedMessage(env, messageId) });
+  return json({ ok: true, message: await loadSerializedMessage(env, messageId), dispatch_id: newDispatchId });
+}
+
+async function dispatchRotateRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (msg.type !== 'task') return fail('not_a_task', 'message is not a task', 400);
+  if (!canManageTaskDispatch(auth, msg)) {
+    return fail('task_assignee_only', 'only the assignee (or owner) can rotate dispatch', 403);
+  }
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const key = pickIdempotencyKey(request, body);
+  if (!isValidIdempotencyKey(key)) {
+    return fail('validation_failed', 'idempotency_key is required for dispatch rotation', 400, {
+      errors: ['invalid_idempotency_key'],
+    });
+  }
+  const existing = await db.findDispatchByMessageKey(env.DB, messageId, key);
+  if (existing) {
+    return json({ ok: true, dispatch: existing, deduplicated: true });
+  }
+  if (msg.task_status === 'done') return fail('task_already_done', 'cannot dispatch a completed task', 409);
+
+  const now = db.nowIso();
+  const newDispatchId = db.newId('dsp');
+  const result = await db.rotateDispatch(env.DB, {
+    messageId,
+    agentId: msg.assignee_id || auth.actor,
+    newDispatchId,
+    idempotencyKey: key,
+    now,
+  });
+  if (!result.inserted) {
+    const raced = await db.findDispatchByMessageKey(env.DB, messageId, key);
+    return json({ ok: true, dispatch: raced, deduplicated: true });
+  }
+  const meta = db.parseMeta(msg.meta);
+  meta.dispatch_id = newDispatchId;
+  meta.dispatch_status = 'active';
+  await db.updateMessageMeta(env.DB, messageId, meta);
+  await db.audit(
+    env.DB,
+    auth.actor,
+    'task.dispatch.rotate',
+    { id: messageId, dispatch_id: newDispatchId, superseded_dispatch_id: result.superseded },
+    now,
+  );
+  await publishMessageUpdate(env, messageId);
+  return json(
+    {
+      ok: true,
+      dispatch: {
+        dispatch_id: newDispatchId,
+        message_id: messageId,
+        agent_id: msg.assignee_id || auth.actor,
+        status: 'active',
+        created_at: now,
+      },
+      superseded_dispatch_id: result.superseded,
+      deduplicated: false,
+    },
+    201,
+  );
+}
+
+async function dispatchTerminateRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (msg.type !== 'task') return fail('not_a_task', 'message is not a task', 400);
+  if (!canManageTaskDispatch(auth, msg)) {
+    return fail('task_assignee_only', 'only the assignee (or owner) can terminate dispatch', 403);
+  }
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const dispatchId = typeof body.dispatch_id === 'string' ? body.dispatch_id.trim() : '';
+  if (!dispatchId) {
+    return fail('validation_failed', 'dispatch_id is required', 400, { errors: ['dispatch_id_required'] });
+  }
+  const parsed = validateDispatchTerminationInput(body);
+  if (!parsed.ok) return fail('validation_failed', 'invalid termination', 400, { errors: parsed.errors });
+  const keyRaw = pickIdempotencyKey(request, body);
+  if (keyRaw !== null && !isValidIdempotencyKey(keyRaw)) {
+    return fail('validation_failed', 'invalid idempotency_key', 400, { errors: ['invalid_idempotency_key'] });
+  }
+  const idempotencyKey = keyRaw ?? `terminate:${dispatchId}:${parsed.value.termination}`;
+
+  const dispatchRow = await db.getDispatch(env.DB, dispatchId);
+  if (!dispatchRow || dispatchRow.message_id !== messageId) {
+    return fail('stale_dispatch', 'dispatch_id not found for this task; task state unchanged', 409);
+  }
+  if (dispatchRow.status !== 'active') {
+    if (dispatchRow.termination === parsed.value.termination && dispatchRow.idempotency_key === idempotencyKey) {
+      return json({ ok: true, dispatch: dispatchRow, deduplicated: true });
+    }
+    return fail('stale_dispatch', `dispatch is ${dispatchRow.status}; task state unchanged`, 409);
+  }
+  const now = db.nowIso();
+  const ok = await db.terminateDispatch(env.DB, {
+    messageId,
+    dispatchId,
+    termination: parsed.value.termination,
+    idempotencyKey,
+    now,
+  });
+  if (!ok) {
+    return fail('stale_dispatch', 'dispatch became stale; task state unchanged', 409);
+  }
+  const meta = db.parseMeta(msg.meta);
+  if (meta.dispatch_id === dispatchId) {
+    meta.dispatch_status = parsed.value.termination;
+    await db.updateMessageMeta(env.DB, messageId, meta);
+  }
+  await db.audit(
+    env.DB,
+    auth.actor,
+    'task.dispatch.terminate',
+    { id: messageId, dispatch_id: dispatchId, termination: parsed.value.termination, reason: parsed.value.reason },
+    now,
+  );
+  await publishMessageUpdate(env, messageId);
+  return json({
+    ok: true,
+    dispatch: await db.getDispatch(env.DB, dispatchId),
+    deduplicated: false,
+    note: 'termination recorded; task is NOT marked done (silence/end is not completion)',
+  });
+}
+
+async function askAnswerRoute(request: Request, env: Env, messageId: string): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (!db.isAskRow(msg)) return fail('not_an_ask', 'message is not an ask', 400);
+  const meta = db.parseMeta(msg.meta);
+  const options = Array.isArray(meta.options) ? meta.options.filter((o): o is string => typeof o === 'string') : [];
+  const validated = validateAskAnswerInput(body, options);
+  if (!validated.ok) return fail('validation_failed', 'invalid ask answer', 400, { errors: validated.errors });
+
+  const keyRaw = pickIdempotencyKey(request, body);
+  if (keyRaw !== null && !isValidIdempotencyKey(keyRaw)) {
+    return fail('validation_failed', 'invalid idempotency_key', 400, { errors: ['invalid_idempotency_key'] });
+  }
+  const idempotencyKey = keyRaw;
+  const answered = (row: MessageRow, dedup: boolean) =>
+    json({
+      ok: true,
+      message: db.serializeMessage(row, []),
+      deduplicated: dedup,
+    });
+
+  if (msg.ask_status === 'answered') {
+    if (idempotencyKey && msg.ask_answer_key === idempotencyKey) {
+      return answered(msg, true);
+    }
+    return fail('already_answered', `ask already answered: ${msg.ask_answer}`, 409, {
+      message: db.serializeMessage(msg, await db.listAcks(env.DB, messageId)),
+    });
+  }
+
+  const now = db.nowIso();
+  const changed = await db.answerAsk(env.DB, {
+    id: messageId,
+    answer: validated.value.answer,
+    by: 'owner',
+    at: now,
+    idempotencyKey,
+  });
+  if (!changed) {
+    const fresh = await db.getMessage(env.DB, messageId);
+    if (fresh && fresh.ask_status === 'answered' && idempotencyKey && fresh.ask_answer_key === idempotencyKey) {
+      return answered(fresh, true);
+    }
+    return fail('already_answered', 'ask was answered concurrently (first resolution kept)', 409, {
+      message: fresh ? db.serializeMessage(fresh, await db.listAcks(env.DB, messageId)) : null,
+    });
+  }
+
+  // Wake ONLY the questioner (no broadcast, no other agents).
+  if (msg.sender_id !== 'owner') {
+    await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'ask_answer', now, 'high');
+  }
+  await db.audit(
+    env.DB,
+    'owner',
+    'ask.answer',
+    { id: messageId, answer: validated.value.answer, option_index: validated.value.option_index },
+    now,
+  );
+  await publishMessageUpdate(env, messageId);
+  return json({ ok: true, message: await loadSerializedMessage(env, messageId), deduplicated: false });
+}
+
+// ---------------------------------------------------------------------------
+// control tower routes
+// ---------------------------------------------------------------------------
+
+async function needsYouRoute(env: Env): Promise<Response> {
+  const snap = await db.getControlTowerSnapshot(env.DB, Date.now());
+  return json({
+    ok: true,
+    now: snap.now,
+    items: snap.needs,
+    needs: snap.needs,
+    waiting: snap.waiting,
+    channels: snap.channels,
+    counts: snap.counts,
+  });
+}
+
+async function channelStatesRoute(env: Env): Promise<Response> {
+  const snap = await db.getControlTowerSnapshot(env.DB, Date.now());
+  return json({ ok: true, now: snap.now, channels: snap.channels, counts: snap.counts });
+}
+
+async function channelReadRoute(request: Request, env: Env, channelId: string): Promise<Response> {
+  const channel = await db.getChannel(env.DB, channelId);
+  if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const maxSeq = await db.latestSeqInChannel(env.DB, channelId);
+  let target = maxSeq;
+  if (body.last_seq !== undefined && body.last_seq !== null) {
+    if (typeof body.last_seq !== 'number' || !Number.isInteger(body.last_seq) || body.last_seq < 0) {
+      return fail('invalid_last_seq', 'last_seq must be a non-negative integer', 400);
+    }
+    target = Math.min(body.last_seq, maxSeq);
+  }
+  const current = await db.getCursor(env.DB, 'owner', channelId);
+  const next = advanceCursor(current?.last_seq ?? 0, target);
+  const now = db.nowIso();
+  const cursor = await db.advanceCursorRow(env.DB, { agentId: 'owner', channelId, lastSeq: next, now });
+  return json({ ok: true, cursor });
+}
+
+async function resolveNeedsItem(
+  env: Env,
+  input: { itemKey: string; note: string; idempotencyKey: string | null; now: string },
+): Promise<
+  | { ok: true; inserted: boolean; row: Awaited<ReturnType<typeof db.getResolution>>; messageId: string; agentId: string | null }
+  | { ok: false; error: string; message: string; status: number }
+> {
+  const parts = input.itemKey.split(':');
+  const kindRaw = parts[0];
+  if (kindRaw === 'agent_stale') {
+    const agentId = parts[1] || '';
+    if (!AGENT_ID_RE.test(agentId) || agentId === 'owner') {
+      return { ok: false, error: 'invalid_item_key', message: 'bad agent id in item_key', status: 400 };
+    }
+    const agent = await db.getAgent(env.DB, agentId);
+    if (!agent) return { ok: false, error: 'agent_not_found', message: 'agent not found', status: 404 };
+    const r = await db.insertAgentResolutionIfNew(env.DB, {
+      agentId,
+      itemKey: input.itemKey,
+      resolvedBy: 'owner',
+      note: input.note,
+      now: input.now,
+    });
+    return { ok: true, inserted: r.inserted, row: null, messageId: '', agentId };
+  }
+  if (!['discuss', 'ack_cant', 'stale_working', 'waiting'].includes(kindRaw)) {
+    return { ok: false, error: 'invalid_item_key', message: 'unsupported item_key prefix', status: 400 };
+  }
+  const messageId = parts[1] || '';
+  if (!MESSAGE_ID_RE.test(messageId)) {
+    return { ok: false, error: 'invalid_item_key', message: 'bad message id in item_key', status: 400 };
+  }
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) {
+    return { ok: false, error: 'message_not_found', message: 'message not found', status: 404 };
+  }
+  if (msg.type === 'approval_request' || db.isAskRow(msg)) {
+    return { ok: false, error: 'invalid_item_key', message: 'approval/ask are resolved via their decision/answer endpoints', status: 400 };
+  }
+  let agentId: string | null = msg.assignee_id && msg.assignee_id !== 'owner' ? msg.assignee_id : null;
+  if (kindRaw === 'ack_cant' && parts[2]) agentId = parts[2];
+  else if (kindRaw === 'stale_working' && parts[2]) agentId = parts[2];
+  else if (!agentId && msg.sender_id !== 'owner') agentId = msg.sender_id;
+
+  const r = await db.insertResolutionIfNew(env.DB, {
+    itemKey: input.itemKey,
+    messageId,
+    kind: kindRaw,
+    resolvedBy: 'owner',
+    note: input.note,
+    resolvedAt: input.now,
+    idempotencyKey: input.idempotencyKey,
+  });
+  if (r.inserted && agentId && agentId !== 'owner') {
+    const exists = await db.getAgent(env.DB, agentId);
+    if (exists) await db.addAgentEvent(env.DB, agentId, messageId, 'resolved', input.now, 'high');
+  }
+  return { ok: true, inserted: r.inserted, row: r.row, messageId, agentId };
+}
+
+async function needsResolveRoute(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const itemKey = typeof body.item_key === 'string' ? body.item_key.trim() : '';
+  if (!itemKey || itemKey.length > 200) {
+    return fail('validation_failed', 'item_key is required', 400, { errors: ['item_key_required'] });
+  }
+  let note = '';
+  if (typeof body.note === 'string') note = body.note;
+  if (Array.from(note).length > 1000) return fail('note_too_long', 'note max 1000 chars', 400);
+  const keyRaw = pickIdempotencyKey(request, body);
+  if (keyRaw !== null && !isValidIdempotencyKey(keyRaw)) {
+    return fail('validation_failed', 'invalid idempotency_key', 400, { errors: ['invalid_idempotency_key'] });
+  }
+  const now = db.nowIso();
+  const result = await resolveNeedsItem(env, { itemKey, note, idempotencyKey: keyRaw, now });
+  if (!result.ok) return fail(result.error, result.message, result.status);
+  if (result.inserted) {
+    await db.audit(env.DB, 'owner', 'needs.resolve', { item_key: itemKey, message_id: result.messageId || null, note }, now);
+    if (result.messageId) await publishMessageUpdate(env, result.messageId);
+  }
+  return json(
+    {
+      ok: true,
+      item_key: itemKey,
+      resolution: result.row,
+      message_id: result.messageId || null,
+      deduplicated: !result.inserted,
+    },
+    result.inserted ? 201 : 200,
+  );
+}
+
+async function messageResolveRoute(request: Request, env: Env, messageId: string): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  let note = typeof body.note === 'string' ? body.note : '';
+  if (Array.from(note).length > 1000) return fail('note_too_long', 'note max 1000 chars', 400);
+  const keyRaw = pickIdempotencyKey(request, body);
+  if (keyRaw !== null && !isValidIdempotencyKey(keyRaw)) {
+    return fail('validation_failed', 'invalid idempotency_key', 400, { errors: ['invalid_idempotency_key'] });
+  }
+  const now = db.nowIso();
+  const keys = new Set<string>();
+  if (msg.type === 'discuss') keys.add(`discuss:${messageId}`);
+  keys.add(`waiting:${messageId}`);
+  keys.add(`stale_working:${messageId}`);
+  const acks = await db.listAcks(env.DB, messageId);
+  for (const a of acks) {
+    keys.add(`ack_cant:${messageId}:${a.agent_id}`);
+    keys.add(`stale_working:${messageId}:${a.agent_id}`);
+  }
+  const resolved: string[] = [];
+  let anyInserted = false;
+  for (const key of keys) {
+    const r = await db.insertResolutionIfNew(env.DB, {
+      itemKey: key,
+      messageId,
+      kind: key.split(':')[0],
+      resolvedBy: 'owner',
+      note,
+      resolvedAt: now,
+      idempotencyKey: keyRaw,
+    });
+    if (r.inserted) anyInserted = true;
+    resolved.push(key);
+  }
+  const notifyAgent = msg.assignee_id && msg.assignee_id !== 'owner' ? msg.assignee_id : msg.sender_id;
+  if (anyInserted && notifyAgent && notifyAgent !== 'owner') {
+    await db.addAgentEvent(env.DB, notifyAgent, messageId, 'resolved', now, 'high');
+  }
+  if (anyInserted) {
+    await db.audit(env.DB, 'owner', 'message.resolve', { id: messageId, keys: resolved }, now);
+    await publishMessageUpdate(env, messageId);
+  }
+  return json({ ok: true, message_id: messageId, resolved: resolved, deduplicated: !anyInserted });
 }
 
 async function copiedRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
@@ -1455,7 +2219,7 @@ async function promoteRoute(request: Request, env: Env, auth: Auth, sourceId: st
     sourceMeta.promoted_to = result.row.id;
     await db.updateMessageMeta(env.DB, source.id, sourceMeta);
     if (source.sender_id !== auth.actor) {
-      await db.addAgentEvent(env.DB, source.sender_id, source.id, 'promoted', now);
+      await db.addAgentEvent(env.DB, source.sender_id, source.id, 'promoted', now, 'high');
     }
     await db.audit(env.DB, auth.actor, 'message.promote', { source_id: source.id, decision_id: result.row.id }, now);
     const promoteChannel = await db.getChannel(env.DB, source.channel_id);
@@ -1591,6 +2355,7 @@ async function heartbeatRoute(request: Request, env: Env, auth: Auth): Promise<R
     usageExtraText,
     usageReportedAt,
   });
+  await db.clearAgentResolution(env.DB, auth.actor);
 
   const paused = await db.isPaused(env.DB);
   return json({
@@ -1661,11 +2426,28 @@ async function signalRoute(env: Env, auth: Auth): Promise<Response> {
     channels: snapshot.channels.map((c) => [c.channel_id, c.unread, c.cursor]),
     required_acks: snapshot.required_ack_ids,
     items: snapshot.items.map((i) => [i.id, i.seq]),
-    events: [snapshot.updates, snapshot.update_items.map((e) => [e.seq, e.reason])],
+    events: [snapshot.updates, snapshot.update_items.map((e) => [e.seq, e.reason, e.importance])],
   };
   const key = await sha256Hex(JSON.stringify(keyMaterial));
+  const updateItems = snapshot.update_items.map((e) => ({ ...e, wake: e.importance !== 'low' }));
+  const wake = computeWakeDecision({
+    paused,
+    unreadItems: snapshot.items.map((i) => ({
+      id: String(i.id),
+      seq: Number(i.seq),
+      type: String(i.type),
+      sender_id: String(i.sender_id),
+      priority: Number(i.priority),
+      reply_policy: (i.reply_policy as 'required' | 'optional' | 'none' | null | undefined) ?? null,
+    })),
+    requiredAckIds: snapshot.required_ack_ids,
+    updateItems: snapshot.update_items,
+    debounceMs: env.WAKE_DEBOUNCE_MS,
+  });
   return json({
     ok: true,
+    api_version: API_VERSION,
+    capabilities: [...CAPABILITIES],
     agent: auth.actor,
     paused,
     unread: snapshot.unread,
@@ -1674,9 +2456,11 @@ async function signalRoute(env: Env, auth: Auth): Promise<Response> {
     required_ack_ids: snapshot.required_ack_ids,
     pending_tasks: snapshot.pending_tasks,
     updates: snapshot.updates,
-    update_items: snapshot.update_items,
+    wake_updates: snapshot.wake_updates,
+    update_items: updateItems,
     channels: snapshot.channels,
     items: snapshot.items,
+    wake,
     key,
     server_time: db.nowIso(),
   });
@@ -1695,7 +2479,10 @@ async function eventsRoute(env: Env, url: URL, auth: Auth): Promise<Response> {
     events: events.map((e) => ({
       seq: e.seq,
       reason: e.reason,
+      importance: e.importance || 'normal',
+      wake: (e.importance || 'normal') !== 'low',
       message_id: e.message_id,
+      message_seq: e.message_seq ?? null,
       created_at: e.created_at,
       message: byId.get(e.message_id) ?? null,
     })),
@@ -1716,6 +2503,460 @@ async function eventsSeenRoute(request: Request, env: Env, auth: Auth): Promise<
   const next = advanceCursor(current, clamped);
   const lastSeq = await db.advanceEventCursor(env.DB, { agentId: auth.actor, lastSeq: next, now: db.nowIso() });
   return json({ ok: true, cursor: { last_seq: lastSeq } });
+}
+
+// ---------------------------------------------------------------------------
+// runtime P0 handlers: claims / atomic inbox / wake log / CLI parity / P1
+// ---------------------------------------------------------------------------
+
+function safeJsonParse(raw: string | null | undefined): unknown {
+  try {
+    return JSON.parse(raw || '{}');
+  } catch {
+    return {};
+  }
+}
+
+function serializeAuditRows(rows: unknown[]): Array<Record<string, unknown>> {
+  return rows.map((r) => {
+    const row = r as Record<string, unknown>;
+    return { seq: row.seq, at: row.at, actor: row.actor, action: row.action, detail: safeJsonParse(String(row.detail ?? '{}')) };
+  });
+}
+
+async function resolveRefRoute(env: Env, url: URL, auth: Auth): Promise<Response> {
+  const ref = (url.searchParams.get('ref') || '').trim();
+  if (!ref) return fail('ref_required', 'ref is required (channel#seq or message id)', 400);
+  let row: MessageRow | null = null;
+  let resolved: Record<string, unknown> = { ref };
+  const hashIdx = ref.lastIndexOf('#');
+  if (hashIdx > 0) {
+    const channelId = ref.slice(0, hashIdx);
+    const seqRaw = ref.slice(hashIdx + 1);
+    if (!CHANNEL_ID_RE.test(channelId) || !/^\d{1,15}$/.test(seqRaw)) {
+      return fail('invalid_ref', 'channel_seq ref must be <channel>#<seq>', 400);
+    }
+    const channel = await db.getChannel(env.DB, channelId);
+    if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+    if (!(await db.canAccessChannel(env.DB, channel, { isOwner: auth.kind === 'owner', agentId: auth.kind === 'agent' ? auth.actor : null }))) {
+      return fail('channel_forbidden', 'not a member of this private channel', 403);
+    }
+    row = await db.getMessageByChannelSeq(env.DB, channelId, Number(seqRaw));
+    resolved = { ref, channel_id: channelId, seq: Number(seqRaw) };
+  } else {
+    if (!MESSAGE_ID_RE.test(ref)) return fail('invalid_ref', 'ref must be channel#seq or a message id', 400);
+    row = await db.getMessage(env.DB, ref);
+    resolved = { ref, message_id: ref };
+  }
+  if (!row || row.deleted_at) return fail('message_not_found', 'message not found', 404);
+  const channel = await db.getChannel(env.DB, row.channel_id);
+  if (channel && !(await db.canAccessChannel(env.DB, channel, { isOwner: auth.kind === 'owner', agentId: auth.kind === 'agent' ? auth.actor : null }))) {
+    return fail('channel_forbidden', 'not a member of this private channel', 403);
+  }
+  return json({ ok: true, resolved, message: db.serializeMessage(row, await db.listAcks(env.DB, row.id)) });
+}
+
+async function inboxRoute(request: Request, env: Env, auth: Auth): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'atomic inbox is for agent tokens', 403);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const channelId = typeof body.channel === 'string' && body.channel ? body.channel : undefined;
+  if (channelId) {
+    if (!CHANNEL_ID_RE.test(channelId)) return fail('invalid_channel_id', 'bad channel_id', 400);
+    const ch = await db.getChannel(env.DB, channelId);
+    if (!ch) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+    if (!(await db.canAccessChannel(env.DB, ch, { isOwner: false, agentId: auth.actor }))) {
+      return fail('channel_forbidden', 'not a member of this private channel', 403);
+    }
+  }
+  const limit = clampInt(typeof body.limit === 'number' ? body.limit : 50, 1, 200, 50);
+  const eventsLimit = clampInt(typeof body.events_limit === 'number' ? body.events_limit : 50, 1, 100, 50);
+  const claim = body.claim !== false;
+  const advance = body.advance !== false;
+  const eventsSeen = body.events_seen !== false;
+  const claimParsed = validateClaimInput({
+    ttl_seconds: body.claim_ttl_seconds ?? body.ttl_seconds,
+    claim_token: body.claim_token,
+  });
+  if (!claimParsed.ok) return fail('validation_failed', 'invalid claim options', 400, { errors: claimParsed.errors });
+  if (body.idempotency_key !== undefined && !isValidIdempotencyKey(body.idempotency_key)) {
+    return fail('validation_failed', 'invalid idempotency_key', 400, { errors: ['invalid_idempotency_key'] });
+  }
+  const claimToken = claimParsed.value.claim_token ?? `clm_${crypto.randomUUID().replace(/-/g, '')}`;
+  const result = await db.atomicInbox(env.DB, {
+    agentId: auth.actor,
+    channelId,
+    limit,
+    eventsLimit,
+    claim,
+    claimToken,
+    ttlSeconds: claimParsed.value.ttl_seconds,
+    advance,
+    eventsSeen,
+    nowMs: Date.now(),
+  });
+  if (!result.ok) {
+    return fail('claim_conflict', 'a message in this inbox batch was claimed by another worker; retry', 409, {
+      conflict: true,
+    });
+  }
+  const messages = await withAcks(env, result.messages);
+  const evRows = await db.getMessagesByIds(env.DB, result.events.map((e) => e.message_id));
+  const evMessages = await withAcks(env, evRows);
+  const byId = new Map(evMessages.map((m) => [m.id, m]));
+  return json({
+    ok: true,
+    api_version: API_VERSION,
+    messages,
+    events: result.events.map((e) => ({
+      seq: e.seq,
+      reason: e.reason,
+      importance: e.importance || 'normal',
+      wake: (e.importance || 'normal') !== 'low',
+      message_id: e.message_id,
+      message_seq: e.message_seq ?? null,
+      created_at: e.created_at,
+      message: byId.get(e.message_id) ?? null,
+    })),
+    claims: result.claims,
+    advanced_channels: result.advanced_channels,
+    event_cursor: result.event_cursor,
+  });
+}
+
+async function claimRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'claims are for agent tokens', 403);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const parsed = validateClaimInput(body);
+  if (!parsed.ok) return fail('validation_failed', 'invalid claim', 400, { errors: parsed.errors });
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  const channel = await db.getChannel(env.DB, msg.channel_id);
+  if (channel && !(await db.canAccessChannel(env.DB, channel, { isOwner: false, agentId: auth.actor }))) {
+    return fail('channel_forbidden', 'not a member of this private channel', 403);
+  }
+  const keyRaw = pickIdempotencyKey(request, body);
+  if (keyRaw !== null && !isValidIdempotencyKey(keyRaw)) {
+    return fail('validation_failed', 'invalid idempotency_key', 400, { errors: ['invalid_idempotency_key'] });
+  }
+  const claimToken = parsed.value.claim_token ?? `clm_${crypto.randomUUID().replace(/-/g, '')}`;
+  const res = await db.claimMessage(env.DB, {
+    messageId,
+    agentId: auth.actor,
+    claimToken,
+    ttlSeconds: parsed.value.ttl_seconds,
+    idempotencyKey: keyRaw,
+    nowMs: Date.now(),
+  });
+  if (!res.ok) {
+    return fail('message_claimed', 'message is already claimed by another worker', 409, {
+      claimed_by: res.claim.agent_id,
+      expires_at: res.claim.expires_at,
+    });
+  }
+  if (!res.deduplicated) {
+    await db.audit(env.DB, auth.actor, 'message.claim', { id: messageId, expires_at: res.claim.expires_at }, db.nowIso());
+  }
+  return json({
+    ok: true,
+    claim: {
+      message_id: res.claim.message_id,
+      agent_id: res.claim.agent_id,
+      claim_token: res.claim.claim_token,
+      claimed_at: res.claim.claimed_at,
+      expires_at: res.claim.expires_at,
+    },
+    deduplicated: res.deduplicated,
+  });
+}
+
+async function claimStatusRoute(env: Env, auth: Auth, messageId: string): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'claims are for agent tokens', 403);
+  const row = await db.getClaim(env.DB, messageId);
+  if (!row) return json({ ok: true, message_id: messageId, claimed: false, claim: null });
+  const active = Date.parse(row.expires_at) > Date.now();
+  return json({
+    ok: true,
+    message_id: messageId,
+    claimed: active,
+    mine: active && row.agent_id === auth.actor,
+    claim: active ? { agent_id: row.agent_id, claim_token: row.agent_id === auth.actor ? row.claim_token : null, expires_at: row.expires_at } : null,
+  });
+}
+
+async function claimReleaseRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'claims are for agent tokens', 403);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const row = await db.getClaim(env.DB, messageId);
+  if (!row) return json({ ok: true, message_id: messageId, released: false });
+  if (row.agent_id !== auth.actor) return fail('not_claim_owner', 'claim belongs to another worker', 409);
+  const token = typeof body.claim_token === 'string' && body.claim_token ? body.claim_token : null;
+  if (token && token !== row.claim_token) return fail('claim_token_mismatch', 'claim_token does not match', 409);
+  const released = await db.releaseClaim(env.DB, { messageId, agentId: auth.actor, claimToken: token });
+  return json({ ok: true, message_id: messageId, released });
+}
+
+async function wakeRoute(request: Request, env: Env, auth: Auth): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'wake log is for agent tokens', 403);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const parsed = validateWakeLogInput(body);
+  if (!parsed.ok) return fail('validation_failed', 'invalid wake log', 400, { errors: parsed.errors });
+  const now = db.nowIso();
+  const row = await db.recordWakeLog(env.DB, {
+    agentId: auth.actor,
+    reason: parsed.value.reason,
+    messageId: parsed.value.message_id,
+    messageSeq: parsed.value.message_seq,
+    signalKey: parsed.value.signal_key,
+    reasons: parsed.value.reasons,
+    details: parsed.value.details,
+    now,
+  });
+  return json({ ok: true, wake: { ...row, details: safeJsonParse(row.details) } }, 201);
+}
+
+async function wakeLogRoute(env: Env, url: URL, auth: Auth): Promise<Response> {
+  const limit = clampInt(parseNonNegInt(url.searchParams.get('limit'), 50), 1, 200, 50);
+  let agentId: string | null = null;
+  if (auth.kind === 'agent') agentId = auth.actor;
+  else {
+    const q = url.searchParams.get('agent');
+    if (q) {
+      if (!AGENT_ID_RE.test(q)) return fail('invalid_agent_id', 'bad agent id', 400);
+      agentId = q;
+    }
+  }
+  const rows = await db.listWakeLog(env.DB, { agentId, limit });
+  return json({
+    ok: true,
+    entries: rows.map((r) => ({ ...r, details: safeJsonParse(r.details) })),
+  });
+}
+
+async function supersedeRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (auth.kind === 'agent' && msg.sender_id !== auth.actor) {
+    return fail('sender_or_owner_only', 'only the sender or owner can supersede', 403);
+  }
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const supersededBy = typeof body.superseded_by === 'string' ? body.superseded_by.trim() : '';
+  if (!MESSAGE_ID_RE.test(supersededBy) || supersededBy === messageId) {
+    return fail('validation_failed', 'superseded_by must be another message id', 400, { errors: ['invalid_superseded_by'] });
+  }
+  const target = await db.getMessage(env.DB, supersededBy);
+  if (!target || target.deleted_at) return fail('target_not_found', 'superseded_by target not found', 404);
+  if (msg.superseded_by && msg.superseded_by !== supersededBy) {
+    return fail('already_superseded', `message already superseded by ${msg.superseded_by}`, 409);
+  }
+  const now = db.nowIso();
+  const dedup = msg.superseded_by === supersededBy;
+  if (!dedup) {
+    await db.setSupersededBy(env.DB, messageId, supersededBy);
+    await db.audit(env.DB, auth.actor, 'message.supersede', { id: messageId, superseded_by: supersededBy }, now);
+    await publishMessageUpdate(env, messageId);
+  }
+  return json({ ok: true, message: await loadSerializedMessage(env, messageId), deduplicated: dedup });
+}
+
+async function pinRoute(request: Request, env: Env, auth: Auth, messageId: string, pin: boolean): Promise<Response> {
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (auth.kind === 'agent' && msg.sender_id !== auth.actor) {
+    return fail('sender_or_owner_only', 'only the sender or owner can pin', 403);
+  }
+  if (pin) {
+    const body = await readJson(request);
+    if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  }
+  const now = db.nowIso();
+  const already = pin ? !!msg.pinned_at : !msg.pinned_at;
+  if (!already) {
+    await db.setPinned(env.DB, messageId, pin ? auth.actor : null, pin ? now : null);
+    await db.audit(env.DB, auth.actor, pin ? 'message.pin' : 'message.unpin', { id: messageId }, now);
+    await publishMessageUpdate(env, messageId);
+  }
+  return json({ ok: true, message: await loadSerializedMessage(env, messageId), deduplicated: already });
+}
+
+function percentile(sorted: number[], p: number): number | null {
+  if (sorted.length === 0) return null;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return sorted[idx];
+}
+
+async function metricsRoute(env: Env): Promise<Response> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const tower = await db.getControlTowerSnapshot(env.DB, nowMs);
+  const working = await db.getWorkingInventory(env.DB, nowMs);
+  const agents = await db.listAgents(env.DB);
+  const statuses = await db.listAgentStatuses(env.DB);
+  const statusMap = new Map(statuses.map((s) => [s.agent_id, s]));
+  let silentAgents = 0;
+  for (const a of agents) {
+    if (a.role !== 'muse' || a.revoked_at) continue;
+    const st = statusMap.get(a.id);
+    if (!st) continue;
+    if (computeSilentDeath({ last_success_at: st.last_success_at, next_planned_at: st.next_planned_at, max_lag_ms: st.max_lag_ms, interval_ms: st.interval_ms }, nowMs).silent) {
+      silentAgents++;
+    }
+  }
+  const askRows = await env.DB.prepare(
+    `SELECT created_at, ask_status, ask_answered_at FROM messages WHERE ask_status IS NOT NULL AND deleted_at IS NULL`,
+  ).all<{ created_at: string; ask_status: string | null; ask_answered_at: string | null }>();
+  const durations: number[] = [];
+  let pendingAsks = 0;
+  let answeredAsks = 0;
+  for (const r of askRows.results) {
+    if (r.ask_status === 'answered') {
+      answeredAsks++;
+      const t0 = Date.parse(r.created_at);
+      const t1 = r.ask_answered_at ? Date.parse(r.ask_answered_at) : NaN;
+      if (Number.isFinite(t0) && Number.isFinite(t1) && t1 >= t0) durations.push(t1 - t0);
+    } else if ((r.ask_status ?? 'pending') === 'pending') pendingAsks++;
+  }
+  durations.sort((a, b) => a - b);
+  const avg = durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : null;
+
+  const claimRows = await env.DB.prepare(
+    `SELECT CASE WHEN expires_at > ? THEN 'active' ELSE 'expired' END AS state, COUNT(*) AS n FROM message_claims GROUP BY state`,
+  )
+    .bind(nowIso)
+    .all<{ state: string; n: number }>();
+  let activeClaims = 0;
+  let expiredClaims = 0;
+  for (const r of claimRows.results) {
+    if (r.state === 'active') activeClaims = Number(r.n);
+    else expiredClaims = Number(r.n);
+  }
+
+  // Shadow routing metrics: read from audit_log entries written by routing code if present.
+  const routingRows = await env.DB.prepare(
+    `SELECT detail FROM audit_log WHERE action LIKE 'routing.%' OR action LIKE 'shadow.%' ORDER BY seq DESC LIMIT 500`,
+  ).all<{ detail: string }>();
+  let routingSamples = 0;
+  let routingMatch = 0;
+  let routingFallback = 0;
+  for (const r of routingRows.results) {
+    const d = safeJsonParse(r.detail) as Record<string, unknown>;
+    if (typeof d.match === 'boolean' || typeof d.matched === 'boolean') {
+      routingSamples++;
+      if (d.match === true || d.matched === true) routingMatch++;
+    }
+    if (d.fallback === true || d.fallback_used === true) routingFallback++;
+  }
+  const routing = {
+    available: routingSamples > 0,
+    source: 'audit_log:routing.*/shadow.*',
+    samples: routingSamples,
+    fallback_samples: routingFallback,
+    match_rate: routingSamples > 0 ? Number((routingMatch / routingSamples).toFixed(4)) : null,
+    fallback_rate: routingSamples > 0 ? Number((routingFallback / routingRows.results.length).toFixed(4)) : (routingRows.results.length > 0 ? 1 : null),
+  };
+
+  return json({
+    ok: true,
+    now: nowIso,
+    asks: {
+      total: askRows.results.length,
+      pending: pendingAsks,
+      answered: answeredAsks,
+      expired_open: tower.needs.filter((n) => n.kind === 'ask' && n.expired).length,
+      avg_response_ms: avg,
+      p50_response_ms: percentile(durations, 50),
+      p95_response_ms: percentile(durations, 95),
+    },
+    stale_working: tower.needs.filter((n) => n.kind === 'stale_working').length,
+    working_open: working.length,
+    working_stale: working.filter((w) => w.stale).length,
+    agent_stale: tower.needs.filter((n) => n.kind === 'agent_stale').length,
+    silent_agents: silentAgents,
+    needs: tower.counts,
+    claims: { active: activeClaims, expired: expiredClaims },
+    routing,
+  });
+}
+
+async function capacityRoute(env: Env): Promise<Response> {
+  const nowMs = Date.now();
+  const retentionDaysRaw = Number.parseInt(env.RETENTION_DAYS ?? '90', 10);
+  const retentionDays = Number.isFinite(retentionDaysRaw) && retentionDaysRaw > 0 ? retentionDaysRaw : 90;
+  const warnMessages = Number.parseInt(env.CAPACITY_WARN_MESSAGES ?? '100000', 10) || 100000;
+  const warnBytes = Number.parseInt(env.CAPACITY_WARN_ARTIFACT_BYTES ?? String(1024 * 1024 * 1024), 10) || 1024 * 1024 * 1024;
+  const cutoff = new Date(nowMs - retentionDays * 86400 * 1000).toISOString();
+  const msg = await env.DB.prepare(
+    `SELECT COUNT(*) AS total,
+            SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS deleted,
+            MIN(created_at) AS oldest,
+            MAX(created_at) AS newest,
+            SUM(CASE WHEN created_at < ? THEN 1 ELSE 0 END) AS older_than_retention
+     FROM messages`,
+  )
+    .bind(cutoff)
+    .first<{ total: number; deleted: number | null; oldest: string | null; newest: string | null; older_than_retention: number | null }>();
+  const art = await env.DB.prepare(
+    `SELECT COUNT(*) AS total, COALESCE(SUM(size), 0) AS bytes, MIN(created_at) AS oldest FROM artifacts`,
+  ).first<{ total: number; bytes: number; oldest: string | null }>();
+  const auditRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM audit_log').first<{ n: number }>();
+  const alerts: string[] = [];
+  const totalMessages = Number(msg?.total ?? 0);
+  if (totalMessages >= warnMessages) alerts.push(`messages_capacity: ${totalMessages} >= ${warnMessages}`);
+  if (Number(art?.bytes ?? 0) >= warnBytes) alerts.push(`artifact_capacity_bytes: ${Number(art?.bytes ?? 0)} >= ${warnBytes}`);
+  const oldMsgs = Number(msg?.older_than_retention ?? 0);
+  if (oldMsgs > 0) alerts.push(`retention_exceeded: ${oldMsgs} messages older than ${retentionDays} days (cutoff ${cutoff})`);
+  return json({
+    ok: true,
+    now: new Date(nowMs).toISOString(),
+    retention: { days: retentionDays, cutoff },
+    thresholds: { warn_messages: warnMessages, warn_artifact_bytes: warnBytes },
+    messages: {
+      total: totalMessages,
+      deleted: Number(msg?.deleted ?? 0),
+      oldest: msg?.oldest ?? null,
+      newest: msg?.newest ?? null,
+      older_than_retention: oldMsgs,
+    },
+    artifacts: { total: Number(art?.total ?? 0), bytes: Number(art?.bytes ?? 0), oldest: art?.oldest ?? null },
+    audit_entries: Number(auditRow?.n ?? 0),
+    alerts,
+  });
+}
+
+async function pushSubscribeRoute(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const sub = (body.subscription && typeof body.subscription === 'object' ? body.subscription : body) as Record<string, unknown>;
+  const keys = (sub.keys && typeof sub.keys === 'object' ? sub.keys : {}) as Record<string, unknown>;
+  const endpoint = typeof sub.endpoint === 'string' ? sub.endpoint.trim() : '';
+  const p256dh = typeof keys.p256dh === 'string' ? keys.p256dh.trim() : '';
+  const auth = typeof keys.auth === 'string' ? keys.auth.trim() : '';
+  if (!endpoint || endpoint.length > 2000 || !/^https?:\/\//.test(endpoint)) {
+    return fail('validation_failed', 'subscription.endpoint must be http(s) URL', 400, { errors: ['invalid_endpoint'] });
+  }
+  if (!/^[A-Za-z0-9_-]{40,200}$/.test(p256dh) || !/^[A-Za-z0-9_-]{10,100}$/.test(auth)) {
+    return fail('validation_failed', 'subscription.keys.p256dh/auth invalid', 400, { errors: ['invalid_subscription_keys'] });
+  }
+  const now = db.nowIso();
+  const row = await db.upsertPushSubscription(env.DB, { endpoint, p256dh, auth, createdBy: 'owner', now });
+  await db.audit(env.DB, 'owner', 'push.subscribe', { id: row.id }, now);
+  return json({ ok: true, subscription: { id: row.id, created_at: row.created_at, updated_at: row.updated_at } }, 201);
+}
+
+async function pushUnsubscribeRoute(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const id = typeof body.id === 'string' ? body.id : null;
+  const endpoint = typeof body.endpoint === 'string' ? body.endpoint : null;
+  if (!id && !endpoint) return fail('validation_failed', 'id or endpoint required', 400, { errors: ['id_or_endpoint_required'] });
+  const now = db.nowIso();
+  const revoked = await db.revokePushSubscription(env.DB, { id, endpoint, now });
+  await db.audit(env.DB, 'owner', 'push.unsubscribe', { id, endpoint_present: !!endpoint }, now);
+  return json({ ok: true, revoked });
 }
 
 // ---------------------------------------------------------------------------
@@ -1767,9 +3008,18 @@ async function approvalDecisionRoute(request: Request, env: Env, messageId: stri
       { message: db.serializeMessage(msg, await db.listAcks(env.DB, messageId)) },
     );
   }
+  if (decision === 'denied' && note.trim() === '') {
+    return fail('validation_failed', 'deny requires a reason note', 400, { errors: ['deny_requires_reason'] });
+  }
 
   const now = db.nowIso();
-  await db.decideApproval(env.DB, { id: messageId, status: decision, by: 'owner', at: now, note });
+  const changed = await db.decideApproval(env.DB, { id: messageId, status: decision, by: 'owner', at: now, note });
+  if (!changed) {
+    const fresh = await db.getMessage(env.DB, messageId);
+    return fail('already_decided', 'approval was decided concurrently (first resolution kept)', 409, {
+      message: fresh ? db.serializeMessage(fresh, await db.listAcks(env.DB, messageId)) : null,
+    });
+  }
   await db.audit(env.DB, 'owner', 'approval.decision', { id: messageId, decision, note }, now);
 
   let notification: ReturnType<typeof db.serializeMessage> | null = null;
@@ -1785,6 +3035,7 @@ async function approvalDecisionRoute(request: Request, env: Env, messageId: stri
       assignee_id: msg.sender_id,
       task_status: null,
       approval_status: null,
+      reply_policy: 'required',
       idempotency_key: `approval:${messageId}`,
       meta: JSON.stringify({ pointer: `message:${messageId}`, kind: 'approval_decision', origin: messageId }),
       created_at: now,
@@ -1904,6 +3155,11 @@ async function artifactDownloadRoute(
   if (deniedDownload) return deniedDownload;
   const row = await db.findArtifact(env.DB, channelId, name, version);
   if (!row || row.filename !== filename) return fail('artifact_not_found', 'artifact not found', 404);
+  const channel = await db.getChannel(env.DB, channelId);
+  if (!channel) return fail('channel_not_found', `channel ${channelId} not found`, 404);
+  if (!(await db.canAccessChannel(env.DB, channel, { isOwner: auth.kind === 'owner', agentId: auth.kind === 'agent' ? auth.actor : null }))) {
+    return fail('channel_forbidden', 'not a member of this private channel', 403);
+  }
   if (!env.ARTIFACTS) return fail('r2_not_configured', 'R2 binding ARTIFACTS is missing', 503);
   const obj = await env.ARTIFACTS.get(row.r2_key);
   if (!obj) return fail('artifact_missing_in_r2', 'metadata exists but R2 object is missing', 404);

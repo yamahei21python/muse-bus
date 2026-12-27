@@ -1,6 +1,6 @@
 // Pure validation + status helpers. No I/O, no Cloudflare globals: unit-testable.
 
-export const MESSAGE_TYPES = ['notify', 'discuss', 'task', 'artifact', 'approval_request', 'decision'] as const;
+export const MESSAGE_TYPES = ['notify', 'discuss', 'task', 'artifact', 'approval_request', 'decision', 'ask'] as const;
 export type MessageType = (typeof MESSAGE_TYPES)[number];
 
 export const ACK_STATES = ['working', 'cant', 'no_reply'] as const;
@@ -12,6 +12,36 @@ export type TaskStatus = (typeof TASK_STATUSES)[number];
 export const PRIORITY_MIN = 0;
 export const PRIORITY_MAX = 2;
 
+export const REPLY_POLICIES = ['required', 'optional', 'none'] as const;
+export type ReplyPolicy = (typeof REPLY_POLICIES)[number];
+
+export function defaultReplyPolicy(type: MessageType): ReplyPolicy {
+  if (type === 'decision') return 'none';
+  if (type === 'notify') return 'required';
+  if (type === 'discuss' || type === 'artifact') return 'optional';
+  return 'required';
+}
+
+export const API_VERSION = 2;
+export const CAPABILITIES = [
+  'needs_you',
+  'ask',
+  'worker_done',
+  'dispatch_fencing',
+  'claims',
+  'atomic_inbox',
+  'wake_importance',
+  'wake_debounce',
+  'reply_policy',
+  'channel_membership',
+  'wake_log',
+  'push_notifications',
+  'supersede',
+  'pins',
+  'audit_self',
+  'metrics',
+] as const;
+
 export const BODY_LIMITS: Record<MessageType, { min: number; max: number }> = {
   notify: { min: 0, max: 200 },
   discuss: { min: 1, max: 20000 },
@@ -19,21 +49,23 @@ export const BODY_LIMITS: Record<MessageType, { min: number; max: number }> = {
   artifact: { min: 0, max: 280 },
   approval_request: { min: 1, max: 2000 },
   decision: { min: 1, max: 280 },
+  ask: { min: 1, max: 2000 },
 };
 
 // null means "any key allowed" (discuss is the free-form human channel).
 const META_ALLOWLIST: Record<MessageType, string[] | null> = {
-  notify: ['pointer', 'kind', 'origin'],
-  task: ['pointer', 'estimate', 'due', 'lineage', 'origin'],
+  notify: ['pointer', 'kind', 'origin', 'waiting'],
+  task: ['pointer', 'estimate', 'due', 'lineage', 'origin', 'waiting'],
   artifact: ['name', 'version', 'filename', 'pointer', 'sha256', 'size', 'lineage'],
   approval_request: ['options', 'pointer', 'deadline', 'origin'],
   decision: ['source_id', 'pointer', 'origin', 'copied'],
+  ask: ['options', 'deadline', 'origin', 'pointer'],
   discuss: null,
 };
 
 // 'attachments' is server-written from verified artifact rows (P1); clients
 // pass refs in the top-level `attachments` field, never inside meta.
-const RESERVED_META_KEYS = ['copied', 'promoted_to', 'deleted', 'attachments'];
+const RESERVED_META_KEYS = ['copied', 'promoted_to', 'deleted', 'attachments', 'worker_done', 'dispatch_id', 'dispatch_status', 'ask_status', 'ask_answer', 'ask_answer_key', 'ask_answered_by', 'ask_answered_at', 'resolved', 'reply_policy', 'importance'];
 
 export const MAX_ATTACHMENTS_PER_MESSAGE = 10;
 
@@ -66,6 +98,7 @@ export interface NormalizedMessageInput {
   attachments: ArtifactRef[];
   pointer: string | null;
   idempotency_key: string;
+  reply_policy: ReplyPolicy;
   meta: Record<string, unknown>;
 }
 
@@ -149,7 +182,7 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
 
   let priority: number;
   if (raw.priority === undefined || raw.priority === null) {
-    priority = type === 'notify' || type === 'approval_request' ? 1 : 0;
+    priority = type === 'notify' || type === 'approval_request' || type === 'ask' ? 1 : 0;
   } else if (typeof raw.priority === 'number' && Number.isInteger(raw.priority)) {
     priority = raw.priority;
   } else {
@@ -177,6 +210,10 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
   }
   if (type === 'approval_request') {
     if (assignee_id && assignee_id !== 'owner') errors.push('approval_assignee_is_owner');
+    assignee_id = 'owner';
+  }
+  if (type === 'ask') {
+    if (assignee_id && assignee_id !== 'owner') errors.push('ask_assignee_is_owner');
     assignee_id = 'owner';
   }
   if (type === 'decision') {
@@ -215,6 +252,32 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
     if (!isPlainObject(raw.meta)) errors.push('invalid_meta');
     else meta = { ...raw.meta };
   }
+  // ask accepts top-level options/deadline as a convenience; normalized into meta.
+  if (type === 'ask') {
+    if (raw.options !== undefined && meta.options === undefined) meta.options = raw.options;
+    if (raw.deadline !== undefined && meta.deadline === undefined) meta.deadline = raw.deadline;
+  }
+  const askOptionsOut = type === 'ask' ? validateAskOptions(meta.options) : null;
+  if (type === 'ask') {
+    if (!askOptionsOut || !askOptionsOut.ok) {
+      const errs = askOptionsOut && !askOptionsOut.ok ? askOptionsOut.errors : ['ask_options_required'];
+      errors.push(...errs);
+    } else {
+      meta.options = askOptionsOut.value;
+    }
+    if (meta.deadline !== undefined && meta.deadline !== null && meta.deadline !== '') {
+      if (typeof meta.deadline !== 'string' || !Number.isFinite(Date.parse(meta.deadline))) {
+        errors.push('invalid_ask_deadline');
+      } else {
+        meta.deadline = new Date(Date.parse(meta.deadline)).toISOString();
+      }
+    } else if (meta.deadline !== undefined) {
+      delete meta.deadline;
+    }
+  }
+  if (type === 'approval_request' && typeof meta.deadline === 'string' && Number.isFinite(Date.parse(meta.deadline))) {
+    meta.deadline = new Date(Date.parse(meta.deadline)).toISOString();
+  }
   const allow = META_ALLOWLIST[type];
   for (const key of Object.keys(meta)) {
     if (RESERVED_META_KEYS.includes(key)) errors.push(`meta_key_reserved:${key}`);
@@ -227,6 +290,15 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
     errors.push('invalid_meta');
   }
   if (metaLen > 4000) errors.push('meta_too_large');
+
+  let reply_policy = defaultReplyPolicy(type);
+  if (raw.reply_policy !== undefined && raw.reply_policy !== null && raw.reply_policy !== '') {
+    if (typeof raw.reply_policy !== 'string' || !(REPLY_POLICIES as readonly string[]).includes(raw.reply_policy)) {
+      errors.push('invalid_reply_policy');
+    } else {
+      reply_policy = raw.reply_policy as ReplyPolicy;
+    }
+  }
 
   if (errors.length > 0) return { ok: false, errors };
 
@@ -246,6 +318,7 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
       attachments,
       pointer,
       idempotency_key,
+      reply_policy,
       meta,
     },
   };
@@ -280,6 +353,251 @@ export function validateTaskStatusInput(raw: unknown): ValidationResult<TaskStat
   const status = isPlainObject(raw) && typeof raw.status === 'string' ? raw.status : '';
   if (!(TASK_STATUSES as readonly string[]).includes(status)) return { ok: false, errors: ['task_status_required'] };
   return { ok: true, value: status as TaskStatus };
+}
+
+// --- ask (minimal structured question: 2..4 options + optional deadline) ---
+
+export function validateAskOptions(raw: unknown): ValidationResult<string[]> {
+  if (!Array.isArray(raw)) return { ok: false, errors: ['ask_options_required'] };
+  if (raw.length < 2 || raw.length > 4) return { ok: false, errors: ['ask_options_count'] };
+  const errors: string[] = [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      errors.push('invalid_ask_option');
+      continue;
+    }
+    const label = item.trim();
+    if (!label) errors.push('ask_option_empty');
+    else if (codePointLen(label) > 200) errors.push('ask_option_too_long');
+    else out.push(label);
+  }
+  if (new Set(out).size !== out.length) errors.push('ask_options_duplicate');
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: out };
+}
+
+export interface NormalizedAskAnswer {
+  answer: string;
+  option_index: number;
+}
+
+export function validateAskAnswerInput(raw: unknown, options: string[]): ValidationResult<NormalizedAskAnswer> {
+  if (!isPlainObject(raw)) return { ok: false, errors: ['body_must_be_object'] };
+  const errors: string[] = [];
+  let chosen = '';
+  let index = -1;
+  if (raw.option_index !== undefined && raw.option_index !== null) {
+    if (typeof raw.option_index !== 'number' || !Number.isInteger(raw.option_index)) {
+      errors.push('invalid_option_index');
+    } else if (raw.option_index < 0 || raw.option_index >= options.length) {
+      errors.push('invalid_option_index');
+    } else {
+      index = raw.option_index;
+      chosen = options[index];
+    }
+  }
+  const rawAnswer = raw.option !== undefined ? raw.option : raw.answer;
+  if (chosen === '' && rawAnswer !== undefined && rawAnswer !== null) {
+    if (typeof rawAnswer !== 'string') errors.push('invalid_ask_answer');
+    else {
+      const found = options.indexOf(rawAnswer);
+      if (found < 0) errors.push('invalid_ask_answer');
+      else {
+        index = found;
+        chosen = options[found];
+      }
+    }
+  }
+  if (chosen === '' && errors.length === 0) errors.push('ask_answer_required');
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: { answer: chosen, option_index: index } };
+}
+
+// --- worker_done (structured task completion evidence) ---
+
+export const WORKER_DONE_OUTCOMES = ['succeeded', 'failed', 'blocked'] as const;
+export type WorkerDoneOutcome = (typeof WORKER_DONE_OUTCOMES)[number];
+
+export interface NormalizedWorkerDone {
+  outcome: WorkerDoneOutcome;
+  summary: string;
+  files_modified: string[];
+  commit: string | null;
+  pr: string | null;
+  test_results: unknown;
+  remaining: unknown;
+}
+
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+export function validateWorkerDone(raw: unknown): ValidationResult<NormalizedWorkerDone> {
+  if (raw === undefined || raw === null) return { ok: false, errors: ['worker_done_required'] };
+  if (!isPlainObject(raw)) return { ok: false, errors: ['worker_done_invalid'] };
+  const errors: string[] = [];
+
+  const outcomeRaw = typeof raw.outcome === 'string' ? raw.outcome : '';
+  if (!(WORKER_DONE_OUTCOMES as readonly string[]).includes(outcomeRaw)) {
+    errors.push(outcomeRaw ? 'worker_done_outcome_invalid' : 'worker_done_outcome_required');
+  }
+
+  const summary = typeof raw.summary === 'string' ? raw.summary.trim() : '';
+  if (!summary) errors.push('worker_done_summary_required');
+  else if (codePointLen(summary) > 4000) errors.push('worker_done_summary_too_long');
+
+  const filesRaw = hasOwn(raw, 'files_modified')
+    ? raw.files_modified
+    : hasOwn(raw, 'files-modified')
+      ? raw['files-modified']
+      : raw.files;
+  const files: string[] = [];
+  if (filesRaw !== undefined && filesRaw !== null) {
+    if (!Array.isArray(filesRaw)) errors.push('worker_done_files_invalid');
+    else {
+      for (const f of filesRaw) {
+        if (typeof f !== 'string' || !f.trim()) errors.push('worker_done_files_invalid');
+        else files.push(f.trim());
+      }
+    }
+  }
+  const commitRaw = raw.commit !== undefined ? raw.commit : raw.commit_sha;
+  const prRaw = raw.pr !== undefined ? raw.pr : raw.pr_url !== undefined ? raw.pr_url : raw.pr_number;
+  const commit = typeof commitRaw === 'string' && commitRaw.trim() ? commitRaw.trim() : null;
+  const pr = typeof prRaw === 'string' && prRaw.trim() ? prRaw.trim() : typeof prRaw === 'number' ? String(prRaw) : null;
+  if (files.length === 0 && !commit && !pr) errors.push('worker_done_files_or_commit_required');
+
+  const testsRaw = hasOwn(raw, 'test_results') ? raw.test_results : raw.tests;
+  let testsValid = false;
+  if (typeof testsRaw === 'string') testsValid = testsRaw.trim().length > 0;
+  else if (Array.isArray(testsRaw)) testsValid = testsRaw.length > 0;
+  else if (isPlainObject(testsRaw)) testsValid = Object.keys(testsRaw).length > 0;
+  if (!testsValid) errors.push('worker_done_test_results_required');
+
+  const remainingPresent = hasOwn(raw, 'remaining');
+  let remaining: unknown = null;
+  if (!remainingPresent || raw.remaining === null || raw.remaining === undefined) {
+    errors.push('worker_done_remaining_required');
+  } else if (typeof raw.remaining === 'string') {
+    if (codePointLen(raw.remaining) > 2000) errors.push('worker_done_remaining_too_long');
+    remaining = raw.remaining.trim();
+  } else if (Array.isArray(raw.remaining)) {
+    const items: string[] = [];
+    for (const item of raw.remaining) {
+      if (typeof item !== 'string') errors.push('worker_done_remaining_invalid');
+      else items.push(item.trim());
+    }
+    remaining = items;
+  } else {
+    errors.push('worker_done_remaining_invalid');
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+  return {
+    ok: true,
+    value: {
+      outcome: outcomeRaw as WorkerDoneOutcome,
+      summary,
+      files_modified: files,
+      commit,
+      pr,
+      test_results: testsRaw,
+      remaining,
+    },
+  };
+}
+
+export const DISPATCH_TERMINATIONS = ['ended', 'destroyed'] as const;
+export type DispatchTermination = (typeof DISPATCH_TERMINATIONS)[number];
+
+export function validateDispatchTerminationInput(raw: unknown): ValidationResult<{ termination: DispatchTermination; reason: string }> {
+  if (!isPlainObject(raw)) return { ok: false, errors: ['body_must_be_object'] };
+  const errors: string[] = [];
+  const term = typeof raw.termination === 'string' ? raw.termination : '';
+  if (!(DISPATCH_TERMINATIONS as readonly string[]).includes(term)) {
+    errors.push(term === 'settled' ? 'settled_requires_worker_done' : 'invalid_termination');
+  }
+  let reason = '';
+  if (raw.reason !== undefined && raw.reason !== null) {
+    if (typeof raw.reason !== 'string') errors.push('invalid_reason');
+    else reason = raw.reason.trim();
+  }
+  if (codePointLen(reason) > 1000) errors.push('reason_too_long');
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: { termination: term as DispatchTermination, reason } };
+}
+
+export function isValidIdempotencyKey(v: unknown): v is string {
+  return typeof v === 'string' && IDEMPOTENCY_RE.test(v);
+}
+
+// --- claims / inbox / wake ---
+
+export const CLAIM_TTL_DEFAULT_SECONDS = 300;
+export const CLAIM_TTL_MIN_SECONDS = 10;
+export const CLAIM_TTL_MAX_SECONDS = 86400;
+export const CLAIM_TOKEN_RE = /^[A-Za-z0-9_.:-]{8,128}$/;
+
+export function validateClaimInput(raw: unknown): ValidationResult<{ ttl_seconds: number; claim_token: string | null }> {
+  if (!isPlainObject(raw)) return { ok: false, errors: ['body_must_be_object'] };
+  const errors: string[] = [];
+  let ttl = CLAIM_TTL_DEFAULT_SECONDS;
+  if (raw.ttl_seconds !== undefined && raw.ttl_seconds !== null) {
+    if (typeof raw.ttl_seconds !== 'number' || !Number.isFinite(raw.ttl_seconds)) errors.push('invalid_ttl_seconds');
+    else {
+      ttl = Math.trunc(raw.ttl_seconds);
+      if (ttl < CLAIM_TTL_MIN_SECONDS || ttl > CLAIM_TTL_MAX_SECONDS) errors.push('invalid_ttl_seconds');
+    }
+  }
+  let claim_token: string | null = null;
+  if (raw.claim_token !== undefined && raw.claim_token !== null && raw.claim_token !== '') {
+    if (typeof raw.claim_token !== 'string' || !CLAIM_TOKEN_RE.test(raw.claim_token)) errors.push('invalid_claim_token');
+    else claim_token = raw.claim_token;
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: { ttl_seconds: ttl, claim_token } };
+}
+
+export interface WakeLogInput {
+  reason: string;
+  message_id: string | null;
+  message_seq: number | null;
+  signal_key: string | null;
+  reasons: unknown[];
+  details: Record<string, unknown>;
+}
+
+export function validateWakeLogInput(raw: unknown): ValidationResult<WakeLogInput> {
+  if (!isPlainObject(raw)) return { ok: false, errors: ['body_must_be_object'] };
+  const errors: string[] = [];
+  const reason = typeof raw.reason === 'string' ? raw.reason.trim() : '';
+  if (!reason) errors.push('wake_reason_required');
+  else if (codePointLen(reason) > 500) errors.push('wake_reason_too_long');
+  let message_id: string | null = null;
+  if (raw.message_id !== undefined && raw.message_id !== null && raw.message_id !== '') {
+    if (typeof raw.message_id !== 'string' || !MESSAGE_ID_RE.test(raw.message_id)) errors.push('invalid_message_id');
+    else message_id = raw.message_id;
+  }
+  let message_seq: number | null = null;
+  if (raw.message_seq !== undefined && raw.message_seq !== null) {
+    if (typeof raw.message_seq !== 'number' || !Number.isInteger(raw.message_seq) || raw.message_seq < 0) {
+      errors.push('invalid_message_seq');
+    } else message_seq = raw.message_seq;
+  }
+  let signal_key: string | null = null;
+  if (raw.signal_key !== undefined && raw.signal_key !== null && raw.signal_key !== '') {
+    if (typeof raw.signal_key !== 'string' || raw.signal_key.length > 200) errors.push('invalid_signal_key');
+    else signal_key = raw.signal_key;
+  }
+  const reasons = Array.isArray(raw.reasons) ? raw.reasons.slice(0, 50) : [];
+  let details: Record<string, unknown> = {};
+  if (raw.details !== undefined && raw.details !== null) {
+    if (!isPlainObject(raw.details)) errors.push('invalid_details');
+    else details = raw.details;
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: { reason, message_id, message_seq, signal_key, reasons, details } };
 }
 
 // --- silent death (無言死) ---
