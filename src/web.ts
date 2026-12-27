@@ -187,6 +187,9 @@ export function renderAppHtml(): string {
   .badge.gate-cleared { border-color: var(--ok); color: var(--ok); }
   .badge.expiredTag { border-color: var(--bad); color: var(--bad); }
   .badge.kindTag { border-color: var(--accent); color: var(--accent); }
+  .badge.routing-single { border-color: var(--accent); color: var(--accent); }
+  .badge.routing-broadcast { border-color: var(--warn); color: var(--warn); }
+  .badge.routing-none { opacity: .7; }
   .notifyOff { opacity: .55; }
   @media (max-width: 760px) { .sidebar { width: 150px; min-width: 130px; } .feedHead input { width: 120px; } }
 </style>
@@ -820,10 +823,24 @@ export function renderAppHtml(): string {
     for (var i = 0; i < s.length; i++) n = (n * 31 + s.charCodeAt(i)) >>> 0;
     return SENDER_PALETTE[n % SENDER_PALETTE.length];
   }
+  function routingBadge(m){
+    var r = m.routing;
+    if (!r || !r.mode) return '';
+    var label, cls;
+    if (r.mode === 'single') { label = '→ ' + displayName(r.target || ''); cls = 'routing-single'; }
+    else if (r.mode === 'broadcast') { label = '全員起床'; cls = 'routing-broadcast'; }
+    else if (r.mode === 'none') { label = '誰も起こさない'; cls = 'routing-none'; }
+    else return '';
+    var reason = r.fallback_reason ? String(r.fallback_reason) : '';
+    if (reason) label += ' (' + reason + ')';
+    var title = 'ルーティング: ' + r.mode + (r.target ? ' → ' + r.target : '') + (reason ? ' / fallback: ' + reason : '') + (r.escalate_at ? ' / エスカレーション ' + fmtDateTime(r.escalate_at) : '');
+    return '<span class="badge ' + cls + '" title="' + esc(title) + '">' + esc(label) + '</span>';
+  }
   function renderMessage(m){
     var h = '<div class="msg t-' + esc(m.type) + '" style="--sender:' + senderColor(m.sender_id) + '" data-msg-id="' + esc(m.id) + '">';
     h += '<div class="mhead"><span class="seq">#' + dispNo(m) + '</span><span class="badge">' + esc(m.type) + '</span>';
     if (m.priority > 0) h += '<span class="badge prio p' + m.priority + '">P' + m.priority + '</span>';
+    h += routingBadge(m);
     h += '<span class="sender">' + esc(displayName(m.sender_id)) + '</span><span>' + esc(fmtDateTime(m.created_at)) + '</span>';
     if (m.thread_id) h += '<span class="badge">thread ' + esc(refNo(m.thread_id)) + '</span>';
     h += '</div>';

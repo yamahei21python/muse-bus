@@ -151,6 +151,14 @@ export function serializeMessage(row: MessageRow, acks: AckRow[] = []) {
     pinned_at: row.pinned_at ?? null,
     pinned_by: row.pinned_by ?? null,
     pinned: !!row.pinned_at,
+    routing: row.routing_mode
+      ? {
+          mode: row.routing_mode,
+          target: row.routing_target ?? null,
+          escalate_at: row.routing_escalate_at ?? null,
+          fallback_reason: row.routing_fallback_reason ?? null,
+        }
+      : null,
     gate: row.gate_status
       ? {
           status: row.gate_status,
@@ -522,7 +530,12 @@ export async function listRecentChannelMessages(
 // --- messages ---
 
 export async function getMessage(db: D1Database, id: string): Promise<MessageRow | null> {
-  return db.prepare('SELECT * FROM messages WHERE id = ?').bind(id).first<MessageRow>();
+  return db
+    .prepare(
+      'SELECT m.*, rd.fallback_reason AS routing_fallback_reason FROM messages m LEFT JOIN routing_decisions rd ON rd.message_id = m.id WHERE m.id = ?',
+    )
+    .bind(id)
+    .first<MessageRow>();
 }
 
 export async function getMessageBySenderKey(
@@ -621,55 +634,57 @@ export async function listMessages(db: D1Database, opts: ListMessagesOpts): Prom
 
   if (opts.threadRoot) {
     const res = await db
-      .prepare('SELECT * FROM messages WHERE (id = ? OR thread_id = ?) AND deleted_at IS NULL ORDER BY seq ASC LIMIT ?')
+      .prepare(
+        'SELECT m.*, rd.fallback_reason AS routing_fallback_reason FROM messages m LEFT JOIN routing_decisions rd ON rd.message_id = m.id WHERE (m.id = ? OR m.thread_id = ?) AND m.deleted_at IS NULL ORDER BY m.seq ASC LIMIT ?',
+      )
       .bind(opts.threadRoot, opts.threadRoot, limit)
       .all<MessageRow>();
     return res.results;
   }
 
-  const where: string[] = ['deleted_at IS NULL'];
+  const where: string[] = ['m.deleted_at IS NULL'];
   const params: unknown[] = [];
   if (opts.channelId) {
-    where.push('channel_id = ?');
+    where.push('m.channel_id = ?');
     params.push(opts.channelId);
   }
   if (opts.type) {
     if (opts.type === 'ask') {
-      where.push('ask_status IS NOT NULL');
+      where.push('m.ask_status IS NOT NULL');
     } else if (opts.type === 'discuss') {
-      where.push("type = 'discuss' AND ask_status IS NULL");
+      where.push("m.type = 'discuss' AND m.ask_status IS NULL");
     } else if (opts.type === 'task') {
-      where.push("type = 'task'");
+      where.push("m.type = 'task'");
     } else {
-      where.push('type = ?');
+      where.push('m.type = ?');
       params.push(opts.type);
     }
   }
-  if (opts.pinnedOnly) where.push('pinned_at IS NOT NULL');
-  if (opts.excludeSuperseded) where.push('superseded_by IS NULL');
+  if (opts.pinnedOnly) where.push('m.pinned_at IS NOT NULL');
+  if (opts.excludeSuperseded) where.push('m.superseded_by IS NULL');
 
   if (opts.tail) {
     const res = await db
-      .prepare(`SELECT * FROM messages WHERE ${where.join(' AND ')} ORDER BY seq DESC LIMIT ?`)
+      .prepare(`SELECT m.*, rd.fallback_reason AS routing_fallback_reason FROM messages m LEFT JOIN routing_decisions rd ON rd.message_id = m.id WHERE ${where.join(' AND ')} ORDER BY m.seq DESC LIMIT ?`)
       .bind(...params, limit)
       .all<MessageRow>();
     return res.results.reverse();
   }
 
   if (opts.beforeSeq !== undefined && opts.beforeSeq > 0) {
-    where.push('seq < ?');
+    where.push('m.seq < ?');
     params.push(opts.beforeSeq);
     const res = await db
-      .prepare(`SELECT * FROM messages WHERE ${where.join(' AND ')} ORDER BY seq DESC LIMIT ?`)
+      .prepare(`SELECT m.*, rd.fallback_reason AS routing_fallback_reason FROM messages m LEFT JOIN routing_decisions rd ON rd.message_id = m.id WHERE ${where.join(' AND ')} ORDER BY m.seq DESC LIMIT ?`)
       .bind(...params, limit)
       .all<MessageRow>();
     return res.results.reverse();
   }
 
-  where.push('seq > ?');
+  where.push('m.seq > ?');
   params.push(opts.afterSeq ?? 0);
   const res = await db
-    .prepare(`SELECT * FROM messages WHERE ${where.join(' AND ')} ORDER BY seq ASC LIMIT ?`)
+    .prepare(`SELECT m.*, rd.fallback_reason AS routing_fallback_reason FROM messages m LEFT JOIN routing_decisions rd ON rd.message_id = m.id WHERE ${where.join(' AND ')} ORDER BY m.seq ASC LIMIT ?`)
     .bind(...params, limit)
     .all<MessageRow>();
   return res.results;
