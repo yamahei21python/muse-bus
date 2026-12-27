@@ -30,6 +30,12 @@ tag = "v1"
 new_sqlite_classes = ["Channel"]
 
 # Secret: wrangler secret put OWNER_TOKEN
+# Optional Phase D live routing: Worker secret GEMINI_API_KEY (server-side Gemini
+# Decision calls; missing key = routing disabled fallback, everyone wakes).
+#   wrangler secret put GEMINI_API_KEY
+# Optional vars: ROUTING_ENABLED (default on; 0/off = hard kill switch),
+#   ROUTING_MODEL (default gemini-decision-2), ROUTING_TIMEOUT_MS (default 2000),
+#   ROUTING_ESCALATION_MS (default 300000 = 5min).
 # Optional owner external notification secrets (never commit values):
 #   VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY / VAPID_SUBJECT
 #   OWNER_NOTIFY_WEBHOOK (generic JSON webhook URL, https recommended)

@@ -237,13 +237,16 @@ async function main() {
       oppoPeer.weekly_reset_at === '2027-01-01T11:02:00.000Z' &&
       oppoPeer.usage_stale === false &&
       peerKeys ===
-        'id,last_success_at,next_planned_at,state,usage_reported_at,usage_stale,weekly_remaining_pct,weekly_reset_at',
+        'id,last_seen_at,last_success_at,next_planned_at,state,unread_by_channel,unread_total,usage_reported_at,usage_stale,weekly_remaining_pct,weekly_reset_at' &&
+      !!oppoPeer.last_seen_at &&
+      typeof oppoPeer.unread_total === 'number' &&
+      Array.isArray(oppoPeer.unread_by_channel),
     { status: peersRes.status, oppoPeer, peerKeys },
   );
   const peersSerialized = JSON.stringify(peersRes.json || {});
   check(
     'agent /api/peers contains no approval/cursor/body/token/task fields',
-    !/(approval|cursor|pending_approvals|token|"body"|task_status|unread)/.test(peersSerialized) &&
+    !/(approval|cursor|pending_approvals|token|"body"|task_status|"last_seq")/.test(peersSerialized) &&
       !((peersRes.json && peersRes.json.peers) || []).some((p) => p.id === 'owner'),
     peersRes.json,
   );
@@ -812,6 +815,101 @@ async function main() {
   const autoPausedRes = await call('POST', `/api/ideas/${autoIdeaPaused.json.idea.id}/auto-claim`, { token: autoTok, body: {} });
   await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: false } });
   check('idea auto: global pause blocks auto-claim (423)', autoOwner.status === 200 && autoPausedRes.status === 423 && autoPausedRes.json.error === 'agents_paused', autoPausedRes.json);
+
+
+  // --- Phase D: live routing + agent state APIs ---
+  const routeCh = 'route' + randomUUID().replace(/-/g, '').slice(0, 6);
+  const routeChCreate = await call('POST', '/api/channels', { token: ownerToken, body: { id: routeCh, topic: 'routing smoke' } });
+  const obsName = 'smoke-obs-' + randomUUID().slice(0, 6);
+  const obsCreate = await call('POST', '/api/agents', { token: ownerToken, body: { name: obsName } });
+  const obsTok = obsCreate.json && obsCreate.json.token;
+  await call('POST', '/api/heartbeat', { token: obsTok, body: { interval_ms: 15000, usage: { weekly_used_pct: 40, reset_at: new Date(Date.now() + 2 * 86400 * 1000).toISOString() } } });
+  const obsChannels = (await call('GET', '/api/channels', { token: obsTok })).json;
+  await baselineRead(obsTok, (obsChannels && obsChannels.channels) || []);
+
+  // owner kill switch: disabled routes broadcast without depending on Gemini
+  const routeOff = await call('POST', '/api/control/routing', { token: ownerToken, body: { enabled: false } });
+  const routeOffAgent = await call('POST', '/api/control/routing', { token: MAC, body: { enabled: false } });
+  check(
+    'routing: owner control toggle (agent rejected)',
+    routeChCreate.status === 201 && routeOff.status === 200 && routeOff.json.routing_enabled === false && routeOffAgent.status === 403,
+    { create: routeChCreate.json, off: routeOff.json, agent: routeOffAgent.json },
+  );
+  const routeMsgOff = await call('POST', '/api/messages', { token: ownerToken, body: { channel_id: routeCh, type: 'discuss', body: 'routing off broadcast', idempotency_key: 'smoke-' + randomUUID() } });
+  const routeDecOff = await call('GET', `/api/messages/${routeMsgOff.json.message.id}/routing`, { token: ownerToken });
+  const routeObsOff = await call('GET', '/api/signal', { token: obsTok });
+  check(
+    'routing: disabled flag falls back to all-wake',
+    routeMsgOff.status === 201 &&
+      routeDecOff.status === 200 &&
+      routeDecOff.json.routing.mode === 'live' &&
+      routeDecOff.json.routing.fallback === true &&
+      routeDecOff.json.routing.fallback_reason === 'routing_disabled' &&
+      routeObsOff.json.wake.should_wake === true &&
+      (routeObsOff.json.items || []).some((i) => i.id === routeMsgOff.json.message.id),
+    routeDecOff.json && routeDecOff.json.routing,
+  );
+  const routeOn = await call('POST', '/api/control/routing', { token: ownerToken, body: { enabled: true } });
+  check('routing: re-enabled', routeOn.status === 200 && routeOn.json.routing_enabled === true, routeOn.json);
+  await call('POST', '/api/cursors', { token: obsTok, body: { channel_id: routeCh, last_seq: routeMsgOff.json.message.seq } });
+
+  // live decision + observer agent (never one of the fixed routing choices)
+  const routeMsgOn = await call('POST', '/api/messages', { token: ownerToken, body: { channel_id: routeCh, type: 'discuss', body: 'routing live decision', idempotency_key: 'smoke-' + randomUUID() } });
+  const routeDecOn = await call('GET', `/api/messages/${routeMsgOn.json.message.id}/routing`, { token: ownerToken });
+  const routeObsOn = await call('GET', '/api/signal', { token: obsTok });
+  const rdec = routeDecOn.json && routeDecOn.json.routing;
+  const obsHas = ((routeObsOn.json && routeObsOn.json.items) || []).some((i) => i.id === routeMsgOn.json.message.id);
+  check(
+    'routing: live decision recorded; fallback wakes non-target, single target suppresses it',
+    routeMsgOn.status === 201 &&
+      routeDecOn.status === 200 &&
+      !!rdec &&
+      rdec.mode === 'live' &&
+      rdec.message_id === routeMsgOn.json.message.id &&
+      typeof rdec.fallback === 'boolean' &&
+      (rdec.fallback === true
+        ? obsHas && routeObsOn.json.wake.should_wake === true
+        : rdec.routed_to
+          ? !obsHas && routeObsOn.json.wake.should_wake === false
+          : !obsHas),
+    rdec,
+  );
+
+  // peers: last_seen_at + per-channel unread summary, no cursor/body
+  const peerObsRes = await call('GET', '/api/peers', { token: MAC });
+  const obsPeer = ((peerObsRes.json && peerObsRes.json.peers) || []).find((p) => p.id === obsName);
+  check(
+    'peers: last_seen_at + unread summary per channel (no cursor/body)',
+    peerObsRes.status === 200 &&
+      !!obsPeer &&
+      !!obsPeer.last_seen_at &&
+      obsPeer.unread_total >= 1 &&
+      obsPeer.unread_by_channel.some((c) => c.channel_id === routeCh) &&
+      !JSON.stringify(obsPeer).includes('last_seq') &&
+      !JSON.stringify(obsPeer).includes('"cursor"'),
+    obsPeer,
+  );
+
+  // my-messages acks: sender only; others/owner rejected; no body leak
+  const mineBody = 'own ack check ' + randomUUID().slice(0, 8);
+  const minePost = await call('POST', '/api/messages', { token: MAC, body: { channel_id: routeCh, type: 'discuss', body: mineBody, idempotency_key: 'smoke-' + randomUUID() } });
+  const mineAck = await call('POST', `/api/messages/${minePost.json.message.id}/ack`, { token: obsTok, body: { state: 'working', note: 'smoke ack' } });
+  const mineAcks = await call('GET', `/api/my-messages/${minePost.json.message.id}/acks`, { token: MAC });
+  const otherAcks = await call('GET', `/api/my-messages/${minePost.json.message.id}/acks`, { token: obsTok });
+  const ownerAcks = await call('GET', `/api/my-messages/${minePost.json.message.id}/acks`, { token: ownerToken });
+  check(
+    'my-messages acks: sender sees acks, others 403, owner 403 agent_only',
+    mineAck.status === 200 &&
+      mineAcks.status === 200 &&
+      mineAcks.json.summary.working === 1 &&
+      mineAcks.json.acks.some((a) => a.agent_id === obsName && a.state === 'working') &&
+      !JSON.stringify(mineAcks.json).includes(mineBody) &&
+      otherAcks.status === 403 &&
+      otherAcks.json.error === 'not_sender' &&
+      ownerAcks.status === 403 &&
+      ownerAcks.json.error === 'agent_only',
+    { mine: mineAcks.json, other: otherAcks.json, owner: ownerAcks.json },
+  );
 
   // --- final sanity: unpause ---
   await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: false } });

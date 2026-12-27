@@ -1,10 +1,21 @@
 // Agent-facing limited peer status. Pure projection so it is unit-testable.
-// Only liveness + weekly capacity fields are exposed: never approvals, cursors,
-// message bodies, task details or token data.
+// Only liveness + weekly capacity + unread summary fields are exposed: never
+// approvals, cursor details, message bodies, task details or token data.
 import type { AgentRow, AgentStatusRow } from './types';
 import { computeSilentDeath } from './validate';
 
 export const USAGE_REPORT_STALE_MS = 6 * 60 * 60 * 1000;
+
+export interface PeerUnreadChannel {
+  channel_id: string;
+  unread: number;
+}
+
+export interface PeerStatusExtras {
+  lastSeenAt?: string | null;
+  unreadTotal?: number;
+  unreadByChannel?: PeerUnreadChannel[];
+}
 
 export interface PeerStatusView {
   id: string;
@@ -15,12 +26,18 @@ export interface PeerStatusView {
   weekly_reset_at: string | null;
   usage_reported_at: string | null;
   usage_stale: boolean;
+  // Phase D: latest poll/heartbeat timestamp + per-channel unread counts
+  // (latest seq - peer cursor; cursor values and bodies are never exposed).
+  last_seen_at: string | null;
+  unread_total: number;
+  unread_by_channel: PeerUnreadChannel[];
 }
 
 export function buildPeerStatusView(
   agent: Pick<AgentRow, 'id' | 'role' | 'revoked_at'>,
   status: AgentStatusRow | null,
   nowMs: number,
+  extras: PeerStatusExtras = {},
 ): PeerStatusView | null {
   if (agent.role !== 'muse' || agent.revoked_at) return null;
   const silent = computeSilentDeath(
@@ -55,5 +72,8 @@ export function buildPeerStatusView(
     weekly_reset_at: status?.usage_reset_at ?? null,
     usage_reported_at: status?.usage_reported_at ?? null,
     usage_stale: usageStale,
+    last_seen_at: extras.lastSeenAt ?? null,
+    unread_total: extras.unreadTotal ?? 0,
+    unread_by_channel: extras.unreadByChannel ?? [],
   };
 }

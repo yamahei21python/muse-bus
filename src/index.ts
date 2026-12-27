@@ -50,13 +50,25 @@ import * as ideas from './ideas';
 import * as auto from './autostart';
 import { buildChannelExportJson, buildChannelExportMarkdown } from './export';
 import {
+  ROUTING_AGENT_CHOICES,
   ROUTING_CHOICES,
+  ROUTING_LIVE_RULE_VERSION,
+  ROUTING_MODEL_DEFAULT,
   ROUTING_RULE_VERSION,
+  buildRoutingAgentCapacity,
+  buildRoutingPrompt,
+  computeEscalationAtMs,
   computeRoutingOutcome,
+  decideLiveRouting,
   isRoutingTarget,
+  resolveRoutingEnabled,
   summarizeRouting,
   validateRoutingInput,
+  type LiveRoutingDecision,
+  type RoutingAgentCapacity,
+  type RoutingChoice,
 } from './routing';
+import { callGeminiDecision } from './gemini';
 
 export { Channel } from './channel';
 
@@ -363,6 +375,14 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
     return pauseRoute(request, env);
   }
+  if (path === '/api/control/routing' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return routingControlRoute(request, env);
+  }
+  if (path === '/api/control/routing' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return routingControlGetRoute(env);
+  }
   if (path === '/api/status' && method === 'GET') {
     if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
     return ownerStatusRoute(env);
@@ -450,6 +470,8 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
 
   // --- messages ---
+  const myAcksMatch = /^\/api\/my-messages\/([A-Za-z0-9_:-]{8,80})\/acks$/.exec(path);
+  if (myAcksMatch && method === 'GET') return myMessageAcksRoute(env, auth, myAcksMatch[1]);
   if (path === '/api/messages' && method === 'GET') return listMessagesRoute(env, url, auth);
   if (path === '/api/messages' && method === 'POST') return createMessageRoute(request, env, auth);
   if ((path === '/api/messages/by-ref' || path === '/api/resolve-ref') && method === 'GET') {
@@ -932,6 +954,30 @@ async function createAgentRoute(request: Request, env: Env): Promise<Response> {
 // control / status
 // ---------------------------------------------------------------------------
 
+// Phase D: owner kill switch for live routing. Setting persists in D1 so it
+// takes effect immediately on the next signal/message without a redeploy;
+// env ROUTING_ENABLED=0/off also disables routing completely.
+async function routingControlRoute(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  if (typeof body.enabled !== 'boolean') return fail('invalid_enabled', 'enabled must be boolean', 400);
+  const enabled = body.enabled;
+  const now = db.nowIso();
+  await db.setSetting(env.DB, 'routing_enabled', enabled ? '1' : '0', now);
+  await db.audit(env.DB, 'owner', enabled ? 'control.routing_enable' : 'control.routing_disable', {}, now);
+  await db.bumpAllAgentVersions(env.DB, 'owner', now);
+  return json({ ok: true, routing_enabled: enabled });
+}
+
+async function routingControlGetRoute(env: Env): Promise<Response> {
+  const setting = await db.getSetting(env.DB, 'routing_enabled');
+  return json({
+    ok: true,
+    routing_enabled: resolveRoutingEnabled(env, setting),
+    routing_enabled_setting: setting,
+  });
+}
+
 async function pauseRoute(request: Request, env: Env): Promise<Response> {
   const body = await readJson(request);
   if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
@@ -1358,7 +1404,9 @@ async function ideaCompleteRoute(request: Request, env: Env, auth: Auth, ideaId:
 
 async function ownerStatusRoute(env: Env): Promise<Response> {
   const nowMs = Date.now();
-  const paused = await db.isPaused(env.DB);
+  const controls = await db.getControlSettings(env.DB);
+  const paused = controls.paused;
+  const routingEnabled = resolveRoutingEnabled(env, controls.routingEnabledSetting);
   const agents = await db.listAgents(env.DB);
   const statuses = await db.listAgentStatuses(env.DB);
   const statusMap = new Map(statuses.map((s) => [s.agent_id, s]));
@@ -1410,6 +1458,7 @@ async function ownerStatusRoute(env: Env): Promise<Response> {
   return json({
     ok: true,
     paused,
+    routing_enabled: routingEnabled,
     now: new Date(nowMs).toISOString(),
     agents: agentViews,
     channels,
@@ -1512,6 +1561,182 @@ async function listMessagesRoute(env: Env, url: URL, auth: Auth): Promise<Respon
     pinnedOnly,
   });
   return json({ ok: true, messages: await withAcks(env, rows) });
+}
+
+interface MessageRoutingRecord {
+  model: string;
+  rule_version: string;
+  source: string;
+  decision: LiveRoutingDecision;
+  probabilities: string;
+  context_from_seq: number | null;
+  context_to_seq: number | null;
+  latency_ms: number | null;
+}
+
+interface MessageRoutingBundle {
+  routing_mode: 'single' | 'none' | 'broadcast' | null;
+  routing_target: string | null;
+  routing_escalate_at: string | null;
+  record: MessageRoutingRecord | null;
+}
+
+async function resolveMessageRouting(
+  env: Env,
+  params: {
+    senderId: string;
+    type: string;
+    body: string;
+    assigneeId: string | null;
+    channel: { id: string; topic?: string | null; access?: string | null };
+    threadRoot: string | null;
+    nowMs: number;
+  },
+): Promise<MessageRoutingBundle> {
+  const none: MessageRoutingBundle = {
+    routing_mode: null,
+    routing_target: null,
+    routing_escalate_at: null,
+    record: null,
+  };
+  if (!isRoutingTarget({ sender_id: params.senderId, type: params.type })) return none;
+  const controls = await db.getControlSettings(env.DB);
+  if (controls.paused) return none;
+  const enabled = resolveRoutingEnabled(env, controls.routingEnabledSetting);
+  const escalationRaw = env.ROUTING_ESCALATION_MS;
+  const escalateAtMs = computeEscalationAtMs(params.nowMs, escalationRaw);
+  const escalationMs = escalateAtMs - params.nowMs;
+  const model = env.ROUTING_MODEL || ROUTING_MODEL_DEFAULT;
+
+  let decision: LiveRoutingDecision;
+  let source = 'server';
+  let recordModel = model;
+  let probabilities = '{}';
+  let contextFrom: number | null = null;
+  let contextTo: number | null = null;
+  let latencyMs: number | null = null;
+
+  if (!enabled) {
+    decision = decideLiveRouting({
+      enabled: false,
+      nowMs: params.nowMs,
+      judgment: null,
+      agents: [],
+      escalationMs: escalationRaw,
+    });
+    recordModel = 'routing-disabled';
+  } else if (
+    params.assigneeId &&
+    params.assigneeId !== 'owner' &&
+    (ROUTING_AGENT_CHOICES as readonly string[]).includes(params.assigneeId)
+  ) {
+    // Explicit nomination wins: deterministic single target, no Gemini call.
+    const target = params.assigneeId as RoutingChoice;
+    const probs = {} as Record<RoutingChoice, number>;
+    for (const choice of ROUTING_CHOICES) probs[choice] = choice === target ? 1 : 0;
+    decision = {
+      mode: 'live',
+      fallback: false,
+      fallback_reason: null,
+      raw_choice: target,
+      choice: target,
+      margin: 1,
+      confidence: 1,
+      adjusted_scores: { ...probs },
+      adjusted_choice: target,
+      adjusted_margin: 1,
+      routing_mode: 'single',
+      routed_to: target,
+      escalate: true,
+      escalation_ms: escalationMs,
+    };
+    probabilities = JSON.stringify(probs);
+    source = 'assignee';
+    recordModel = 'assignee-override';
+  } else {
+    let geminiResult: Awaited<ReturnType<typeof callGeminiDecision>>;
+    let capacity: RoutingAgentCapacity[] = [];
+    if (!env.GEMINI_API_KEY || !env.GEMINI_API_KEY.trim()) {
+      geminiResult = { ok: false, error: 'missing_api_key' };
+    } else {
+      const recent = await db.listRecentChannelMessages(env.DB, params.channel.id, 10);
+      let root: MessageRow | null = null;
+      if (params.threadRoot && !recent.some((m) => m.id === params.threadRoot)) {
+        root = await db.getMessage(env.DB, params.threadRoot);
+        if (root && (root.deleted_at || root.channel_id !== params.channel.id)) root = null;
+      }
+      const [agents, statuses, working] = await Promise.all([
+        db.listAgents(env.DB),
+        db.listAgentStatuses(env.DB),
+        db.countWorkingAcksByAgent(env.DB),
+      ]);
+      let accessible: Set<string> | null = null;
+      const isOpen =
+        params.channel.id === 'general' ||
+        params.channel.id === 'decisions' ||
+        (params.channel.access ?? 'open') === 'open';
+      if (!isOpen) {
+        const members = await db.listChannelMembers(env.DB, params.channel.id);
+        accessible = new Set(members.map((m) => m.agent_id));
+      }
+      capacity = buildRoutingAgentCapacity(agents, statuses, working, accessible, params.nowMs);
+      const promptInput = buildRoutingPrompt({
+        rule_version: ROUTING_LIVE_RULE_VERSION,
+        channel: { id: params.channel.id, topic: params.channel.topic || '' },
+        agents: capacity,
+        thread_root: root
+          ? { seq: root.seq, sender_id: root.sender_id, type: root.type, body: root.body }
+          : null,
+        context: recent.map((m) => ({
+          seq: m.seq,
+          sender_id: m.sender_id,
+          type: m.type,
+          body: m.body,
+        })),
+        message: {
+          seq: null,
+          sender_id: params.senderId,
+          type: params.type,
+          body: params.body,
+          assignee_id: params.assigneeId,
+        },
+      });
+      contextFrom = recent.length > 0 ? recent[0].seq : null;
+      contextTo = recent.length > 0 ? recent[recent.length - 1].seq : null;
+      const t0 = Date.now();
+      geminiResult = await callGeminiDecision(env, promptInput);
+      latencyMs = Date.now() - t0;
+    }
+    decision = decideLiveRouting({
+      enabled: true,
+      nowMs: params.nowMs,
+      judgment: geminiResult.ok ? geminiResult.value : null,
+      failureReason: geminiResult.ok ? null : geminiResult.error,
+      agents: capacity,
+      escalationMs: escalationRaw,
+    });
+    if (geminiResult.ok) probabilities = JSON.stringify(geminiResult.value.probabilities);
+  }
+
+  const routingMode = decision.routing_mode;
+  const routingTarget = routingMode === 'single' ? decision.routed_to : null;
+  const routingEscalateAt =
+    routingMode === 'single' && decision.escalate ? new Date(escalateAtMs).toISOString() : null;
+  return {
+    routing_mode: routingMode,
+    routing_target: routingTarget,
+    routing_escalate_at: routingEscalateAt,
+    record: {
+      model: recordModel,
+      rule_version: ROUTING_LIVE_RULE_VERSION,
+      source,
+      decision,
+      probabilities,
+      context_from_seq: contextFrom,
+      context_to_seq: contextTo,
+      latency_ms: latencyMs,
+    },
+  };
 }
 
 async function createMessageRoute(request: Request, env: Env, auth: Auth): Promise<Response> {
@@ -1648,7 +1873,19 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
 
   const id = db.newId('msg');
   const now = db.nowIso();
+  const nowMs = Date.now();
   const bodyText = input.type === 'decision' ? input.body.trim() : input.body;
+  // Phase D live routing is computed before insert (bounded Gemini timeout;
+  // failures become broadcast) so the first signal poll already knows the target.
+  const routing = await resolveMessageRouting(env, {
+    senderId: auth.actor,
+    type: input.type,
+    body: bodyText,
+    assigneeId: input.assignee_id ?? null,
+    channel,
+    threadRoot,
+    nowMs,
+  });
   const result = await db.insertMessageIfNew(env.DB, {
     id,
     channel_id: input.channel_id,
@@ -1662,6 +1899,9 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     approval_status: approvalStatus,
     ask_status: askStatus,
     reply_policy: input.reply_policy,
+    routing_mode: routing.routing_mode,
+    routing_target: routing.routing_target,
+    routing_escalate_at: routing.routing_escalate_at,
     idempotency_key: input.idempotency_key,
     meta: JSON.stringify(meta),
     created_at: now,
@@ -1675,6 +1915,51 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     });
   }
 
+  if (routing.record) {
+    const rec = routing.record;
+    const d = rec.decision;
+    await db.insertRoutingDecisionIfNew(env.DB, {
+      message_id: result.row.id,
+      judged_by: 'owner',
+      model: rec.model,
+      rule_version: rec.rule_version,
+      choice: d.choice,
+      probabilities: rec.probabilities,
+      confidence: d.confidence,
+      margin: d.margin,
+      fallback: d.fallback ? 1 : 0,
+      context_from_seq: rec.context_from_seq,
+      context_to_seq: rec.context_to_seq,
+      created_at: now,
+      source: rec.source,
+      mode: 'live',
+      fallback_reason: d.fallback_reason,
+      adjusted_scores: JSON.stringify(d.adjusted_scores ?? {}),
+      adjusted_choice: d.adjusted_choice,
+      adjusted_margin: d.adjusted_margin,
+      routed_to: routing.routing_target,
+      escalation_due_at: routing.routing_escalate_at,
+      latency_ms: rec.latency_ms,
+    });
+    await db.audit(
+      env.DB,
+      'owner',
+      'routing.live',
+      {
+        id: result.row.id,
+        choice: d.choice,
+        adjusted_choice: d.adjusted_choice,
+        routed_to: routing.routing_target,
+        fallback: d.fallback,
+        fallback_reason: d.fallback_reason,
+        confidence: d.confidence,
+        margin: d.margin,
+        adjusted_margin: d.adjusted_margin,
+        source: rec.source,
+      },
+      now,
+    );
+  }
   if (attachmentRows.length > 0) {
     await db.insertMessageAttachments(
       env.DB,
@@ -1766,6 +2051,18 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
     await db.updateTaskStatus(env.DB, messageId, 'doing');
   }
 
+  // Phase D: the routed target answered, so stop/trigger escalation for the
+  // other agents without adding any query to /api/signal.
+  if (msg.routing_mode === 'single' && msg.routing_target === auth.actor) {
+    if (validated.value.state === 'cant') {
+      await db.updateMessageRoutingEscalation(env.DB, messageId, now);
+      await db.audit(env.DB, auth.actor, 'routing.ack', { id: messageId, state: 'cant', action: 'escalate_now' }, now);
+    } else {
+      await db.updateMessageRoutingEscalation(env.DB, messageId, null);
+      await db.audit(env.DB, auth.actor, 'routing.ack', { id: messageId, state: validated.value.state, action: 'stop_escalation' }, now);
+    }
+  }
+
   if (changed && msg.sender_id !== auth.actor) {
     // ack-only updates are low importance: badge only, never wake the sender.
     await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'ack', now, 'low');
@@ -1781,11 +2078,12 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
   });
 }
 
-// --- Gemini Decision shadow routing ---
-// Shadow mode: judgments are recorded for accuracy measurement only.
-// Signal / wake / required-ack behaviour is deliberately untouched; the
-// switch to "only the assignee wakes" is a separate owner decision after
-// the shadow record is reviewed (decisions seq279).
+// --- Gemini Decision routing (Phase D: live server-side) ---
+// Live routing decisions are computed in createMessageRoute before the
+// message is inserted (bounded Gemini timeout; any failure falls back to
+// broadcast = all agents wake). The legacy agent-judge endpoints below stay
+// for backward compatibility: POST /routing only fills a missing shadow row
+// (INSERT OR IGNORE) and never changes wake state once a live row exists.
 
 async function routingContextRoute(env: Env, auth: Auth, messageId: string): Promise<Response> {
   if (auth.kind !== 'agent') return fail('agent_only', 'routing context is for agent tokens', 403);
@@ -1794,7 +2092,7 @@ async function routingContextRoute(env: Env, auth: Auth, messageId: string): Pro
   const denied = await messageChannelAccessError(env, auth, msg.channel_id);
   if (denied) return denied;
   if (!isRoutingTarget(msg)) {
-    return fail('routing_not_applicable', 'only owner posts and tasks are shadow-routed', 400);
+    return fail('routing_not_applicable', 'only owner posts and tasks are routed', 400);
   }
   const existing = await db.getRoutingDecision(env.DB, messageId);
   const channel = await db.getChannel(env.DB, msg.channel_id);
@@ -1821,7 +2119,7 @@ async function routingContextRoute(env: Env, auth: Auth, messageId: string): Pro
   });
   return json({
     ok: true,
-    mode: 'shadow',
+    mode: 'live',
     rule_version: ROUTING_RULE_VERSION,
     choices: [...ROUTING_CHOICES],
     already_judged: existing ? db.serializeRoutingDecision(existing) : null,
@@ -1872,7 +2170,7 @@ async function routingRecordRoute(request: Request, env: Env, auth: Auth, messag
   const denied = await messageChannelAccessError(env, auth, msg.channel_id);
   if (denied) return denied;
   if (!isRoutingTarget(msg)) {
-    return fail('routing_not_applicable', 'only owner posts and tasks are shadow-routed', 400);
+    return fail('routing_not_applicable', 'only owner posts and tasks are routed', 400);
   }
   if (msg.sender_id === auth.actor) return fail('cannot_route_own_message', 'cannot judge your own message', 400);
 
@@ -1891,6 +2189,9 @@ async function routingRecordRoute(request: Request, env: Env, auth: Auth, messag
     context_from_seq: validated.value.context_from_seq,
     context_to_seq: validated.value.context_to_seq,
     created_at: now,
+    source: 'agent',
+    mode: 'shadow',
+    fallback_reason: outcome.fallback_reason,
   });
   const stored = await db.getRoutingDecision(env.DB, messageId);
   if (recorded) {
@@ -1916,6 +2217,8 @@ async function routingGetRoute(env: Env, auth: Auth, messageId: string): Promise
 
 async function routingListRoute(env: Env, url: URL, auth: Auth): Promise<Response> {
   const limit = clampInt(parseNonNegInt(url.searchParams.get('limit'), 100), 1, 500, 100);
+  const controls = await db.getControlSettings(env.DB);
+  const routingEnabled = resolveRoutingEnabled(env, controls.routingEnabledSetting);
   const rows = await db.listRoutingDecisions(env.DB, limit);
   // Invite-channel judgments are hidden from non-member agents.
   const visible: typeof rows = [];
@@ -1924,15 +2227,30 @@ async function routingListRoute(env: Env, url: URL, auth: Auth): Promise<Respons
       visible.push(row);
     }
   }
+  const fallbackReasons: Record<string, number> = {};
+  let liveRows = 0;
+  let routedRows = 0;
+  for (const r of visible) {
+    if ((r.mode ?? 'shadow') === 'live') liveRows += 1;
+    if (r.routed_to) routedRows += 1;
+    const reason = r.fallback_reason ?? (r.fallback !== 0 ? 'fallback' : null);
+    if (reason) fallbackReasons[reason] = (fallbackReasons[reason] ?? 0) + 1;
+  }
   return json({
     ok: true,
-    mode: 'shadow',
+    mode: 'live',
+    routing_enabled: routingEnabled,
     stats: summarizeRouting(visible.map((r) => ({
       choice: r.choice,
       confidence: r.confidence,
       fallback: r.fallback !== 0,
       actual_agent: r.actual_agent,
     }))),
+    live_stats: {
+      live_rows: liveRows,
+      routed_rows: routedRows,
+      fallback_reasons: fallbackReasons,
+    },
     routing: visible.map((r) => ({
       ...db.serializeRoutingDecision(r),
       message_seq: r.message_seq,
@@ -2835,19 +3153,88 @@ async function pollRoute(env: Env, auth: Auth): Promise<Response> {
 async function peersRoute(env: Env, auth: Auth): Promise<Response> {
   if (auth.kind !== 'agent') return fail('agent_only', 'peers is for agent tokens', 403);
   const nowMs = Date.now();
-  // Aggregate tables only: agents + agent_status (no messages/cursors/approvals).
-  const [agents, statuses] = await Promise.all([db.listAgents(env.DB), db.listAgentStatuses(env.DB)]);
+  // Aggregate/on-demand tables only: agents + agent_status + agent_state
+  // (last_seen_at) + caller-visible channel seqs/cursors for unread summaries.
+  // No message bodies, task details, approvals or cursor values are exposed.
+  const [agents, statuses, states, channelSeqs, cursorRows] = await Promise.all([
+    db.listAgents(env.DB),
+    db.listAgentStatuses(env.DB),
+    db.listAgentStates(env.DB),
+    db.getVisibleChannelLatestSeqs(env.DB, auth.actor),
+    db.listVisibleChannelCursors(env.DB, auth.actor),
+  ]);
   const statusMap = new Map(statuses.map((s) => [s.agent_id, s]));
+  const stateMap = new Map(states.map((s) => [s.agent_id, s]));
+  const cursorMap = new Map<string, number>();
+  for (const c of cursorRows) cursorMap.set(`${c.agent_id}\u0000${c.channel_id}`, c.last_seq);
   const peers = agents
-    .map((a) => buildPeerStatusView(a, statusMap.get(a.id) ?? null, nowMs))
+    .map((a) => {
+      const st = statusMap.get(a.id) ?? null;
+      const stateRow = stateMap.get(a.id) ?? null;
+      let lastSeenAt: string | null = null;
+      let lastSeenMs = -Infinity;
+      for (const iso of [stateRow?.last_seen_at ?? null, st?.last_success_at ?? null]) {
+        if (!iso) continue;
+        const t = Date.parse(iso);
+        if (Number.isFinite(t) && t > lastSeenMs) {
+          lastSeenMs = t;
+          lastSeenAt = iso;
+        }
+      }
+      const unreadByChannel: Array<{ channel_id: string; unread: number }> = [];
+      let unreadTotal = 0;
+      for (const ch of channelSeqs) {
+        const cursor = cursorMap.get(`${a.id}\u0000${ch.channel_id}`) ?? 0;
+        const unread = Math.max(0, ch.latest_seq - cursor);
+        if (unread > 0) {
+          unreadByChannel.push({ channel_id: ch.channel_id, unread });
+          unreadTotal += unread;
+        }
+      }
+      return buildPeerStatusView(a, st, nowMs, { lastSeenAt, unreadTotal, unreadByChannel });
+    })
     .filter((p): p is NonNullable<typeof p> => p !== null);
   return json({ ok: true, now: new Date(nowMs).toISOString(), peers });
 }
 
+// Phase D: ack states for messages the calling agent sent itself. Only the
+// sender can read it; no other message bodies or task contents are included.
+async function myMessageAcksRoute(env: Env, auth: Auth, messageId: string): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'my-messages is for agent tokens', 403);
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (msg.sender_id !== auth.actor) {
+    return fail('not_sender', 'only the sender can read acks for this message', 403);
+  }
+  const acks = await db.listAcks(env.DB, messageId);
+  const summary = { total: acks.length, working: 0, cant: 0, no_reply: 0 };
+  for (const a of acks) {
+    if (a.state === 'working') summary.working += 1;
+    else if (a.state === 'cant') summary.cant += 1;
+    else if (a.state === 'no_reply') summary.no_reply += 1;
+  }
+  return json({
+    ok: true,
+    message: {
+      id: msg.id,
+      seq: msg.seq,
+      channel_seq: msg.channel_seq ?? null,
+      channel_id: msg.channel_id,
+      type: db.isAskRow(msg) ? 'ask' : msg.type,
+      created_at: msg.created_at,
+    },
+    acks: acks.map(db.serializeAck),
+    summary,
+  });
+}
+
 async function signalRoute(env: Env, auth: Auth): Promise<Response> {
   if (auth.kind !== 'agent') return fail('agent_only', 'signal is for agent tokens; owner uses /api/status', 403);
-  const snapshot = await db.getSignalSnapshot(env.DB, auth.actor);
-  const paused = await db.isPaused(env.DB);
+  const controls = await db.getControlSettings(env.DB);
+  const paused = controls.paused;
+  const routingEnabled = resolveRoutingEnabled(env, controls.routingEnabledSetting);
+  const nowMs = Date.now();
+  const snapshot = await db.getSignalSnapshot(env.DB, auth.actor, { nowMs, routingEnabled });
   const keyMaterial = {
     paused,
     channels: snapshot.channels.map((c) => [c.channel_id, c.unread, c.cursor]),
@@ -2889,6 +3276,7 @@ async function signalRoute(env: Env, auth: Auth): Promise<Response> {
     items: snapshot.items,
     wake,
     key,
+    routing_enabled: routingEnabled,
     server_time: db.nowIso(),
   });
 }

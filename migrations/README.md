@@ -18,9 +18,11 @@ node scripts/preflight.mjs --remote
 npx wrangler d1 execute muse-bus --local  --file=./migrations/0008_runtime_p0.sql
 # Existing DB that already applied 0001..0008 (production): apply 0009 only
 npx wrangler d1 execute muse-bus --local --file=./migrations/0009_ideas.sql
-# Existing DB already on 0009 (current production): apply 0010
+# Existing DB already on 0009 (before Phase C2): apply 0010
 npx wrangler d1 execute muse-bus --local --file=./migrations/0010_idea_autostart.sql
-npm run db:migrate:autostart   # remote 0010
+# Existing DB already on 0010 (current production): apply 0011
+npx wrangler d1 execute muse-bus --local --file=./migrations/0011_routing_live.sql
+npm run db:migrate:routing   # remote 0011
 
 # 3. verify schema + counts
 node scripts/preflight.mjs --remote
@@ -36,6 +38,7 @@ node scripts/smoke-runtime.mjs "$BASE" "$OWNER_TOKEN"
 | 0008 | `0008_runtime_p0.sql` | `ask_*` / `reply_policy` / `superseded_by` / `pinned_*` on messages, `acks.dispatch_id`, `agent_events.importance`, `task_dispatches`, `message_resolutions`, `message_claims`, `wake_log`, `push_subscriptions`, `owner_notification_state`, `agent_resolutions`, existing task dispatch backfill. Additive only (does not recreate membership) |
 | 0009 | `0009_ideas.sql` | `ideas` table for Phase C1 idea board (additive only; no existing table changed) |
 | 0010 | `0010_idea_autostart.sql` | `ideas.claimed_via` ('manual'|'auto') for Phase C2 auto-start (additive only) |
+| 0011 | `0011_routing_live.sql` | `messages.routing_mode/target/escalate_at` + `routing_decisions` live columns (`source/mode/fallback_reason/adjusted_*/routed_to/escalation_due_at/latency_ms`) for Phase D live routing (additive only) |
 
 ## Rollback
 

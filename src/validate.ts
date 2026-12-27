@@ -40,6 +40,9 @@ export const CAPABILITIES = [
   'pins',
   'audit_self',
   'metrics',
+  'routing_live',
+  'peer_unread',
+  'my_message_acks',
 ] as const;
 
 export const BODY_LIMITS: Record<MessageType, { min: number; max: number }> = {
