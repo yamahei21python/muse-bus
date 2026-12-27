@@ -69,7 +69,14 @@ import {
   type RoutingAgentCapacity,
   type RoutingChoice,
 } from './routing';
-import { callGeminiDecision } from './gemini';
+import { callGeminiDecision, callGeminiIdeaAutoOk } from './gemini';
+import {
+  IDEA_AUTO_OK_CONFIDENCE_MIN,
+  IDEA_AUTO_OK_RULE_VERSION,
+  buildIdeaAutoOkPrompt,
+  decideIdeaAutoOk,
+  precheckIdeaAutoOk,
+} from './idea_judge';
 
 export { Channel } from './channel';
 
@@ -338,7 +345,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   // --- Phase C1 idea board ---
   if (path === '/api/ideas' && method === 'GET') return ideasListRoute(env, url, auth);
   if (path === '/api/ideas' && method === 'POST') return ideaCreateRoute(request, env, auth);
-  const ideaMatch = /^\/api\/ideas\/([A-Za-z0-9_:-]{8,80})(?:\/(claim|complete|auto-claim|fail|auto-fail))?$/.exec(path);
+  const ideaMatch = /^\/api\/ideas\/([A-Za-z0-9_:-]{8,80})(?:\/(claim|complete|auto-claim|auto-ok-judge|fail|auto-fail))?$/.exec(path);
   if (ideaMatch) {
     const ideaId = ideaMatch[1];
     const ideaAction = ideaMatch[2] ?? null;
@@ -347,6 +354,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (ideaAction === 'claim' && method === 'POST') return ideaClaimRoute(request, env, auth, ideaId);
     if (ideaAction === 'complete' && method === 'POST') return ideaCompleteRoute(request, env, auth, ideaId);
     if (ideaAction === 'auto-claim' && method === 'POST') return ideaAutoClaimRoute(env, auth, ideaId);
+    if (ideaAction === 'auto-ok-judge' && method === 'POST') return ideaAutoOkJudgeRoute(request, env, auth, ideaId);
     if ((ideaAction === 'fail' || ideaAction === 'auto-fail') && method === 'POST') return ideaFailRoute(request, env, auth, ideaId);
   }
 
@@ -1356,6 +1364,109 @@ async function ideaAutoClaimRoute(env: Env, auth: Auth, ideaId: string): Promise
     budget: triggers.budget,
     reset_at: triggers.reset_at,
     report_message_id: reportId,
+  });
+}
+
+async function ideaAutoOkJudgeRoute(request: Request, env: Env, auth: Auth, ideaId: string): Promise<Response> {
+  // Owner-only: agents must never trigger or apply auto_ok (even indirectly).
+  if (auth.kind !== 'owner') {
+    return fail('owner_only', 'idea auto_ok judgment is owner-only', 403);
+  }
+  const raw = await readJson(request);
+  if (raw === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  await ideas.revertExpiredIdeas(env.DB, now);
+  const idea = await ideas.getIdea(env.DB, ideaId);
+  if (!idea) return fail('idea_not_found', 'idea not found', 404);
+  if (idea.state !== 'idea' && idea.state !== 'ready') {
+    return fail('idea_not_judgeable', `cannot judge an idea in state ${idea.state}`, 409);
+  }
+  const model = env.ROUTING_MODEL || ROUTING_MODEL_DEFAULT;
+  const pre = precheckIdeaAutoOk({
+    id: idea.id,
+    title: idea.title,
+    background: idea.background,
+    minimal_deliverable: idea.minimal_deliverable,
+    expected_usage_pct: idea.expected_usage_pct,
+    risk: idea.risk,
+    state: idea.state,
+    external_irreversible: !!idea.external_irreversible,
+    priority: idea.priority,
+  });
+
+  let outcome;
+  let probabilities: Record<string, number> | null = null;
+  let latencyMs: number | null = null;
+  if (!pre.ok) {
+    // Hard safety/flag failures never reach Gemini and never set auto_ok.
+    outcome = {
+      applied: false,
+      choice: 'ng' as const,
+      confidence: null,
+      reason: pre.reason,
+      threshold: IDEA_AUTO_OK_CONFIDENCE_MIN,
+    };
+  } else {
+    const promptInput = buildIdeaAutoOkPrompt({
+      id: idea.id,
+      title: idea.title,
+      background: idea.background,
+      minimal_deliverable: idea.minimal_deliverable,
+      expected_usage_pct: idea.expected_usage_pct,
+      risk: idea.risk,
+      state: idea.state,
+      external_irreversible: !!idea.external_irreversible,
+      priority: idea.priority,
+    });
+    const t0 = Date.now();
+    const gemini = await callGeminiIdeaAutoOk(env, promptInput);
+    latencyMs = Date.now() - t0;
+    if (gemini.ok) {
+      probabilities = gemini.value.probabilities;
+      outcome = decideIdeaAutoOk({ judgment: gemini.value, confidenceMin: IDEA_AUTO_OK_CONFIDENCE_MIN });
+    } else {
+      outcome = decideIdeaAutoOk({
+        judgment: null,
+        failureReason: gemini.error,
+        confidenceMin: IDEA_AUTO_OK_CONFIDENCE_MIN,
+      });
+    }
+  }
+
+  await ideas.recordIdeaAutoOkJudge(env.DB, {
+    id: ideaId,
+    choice: outcome.choice,
+    confidence: outcome.confidence,
+    reason: outcome.reason,
+    at: now,
+    model: pre.ok ? model : null,
+    applied: outcome.applied,
+  });
+  await db.audit(env.DB, auth.actor, 'idea.auto_ok.judge', {
+    id: ideaId,
+    applied: outcome.applied,
+    choice: outcome.choice,
+    confidence: outcome.confidence,
+    reason: outcome.reason,
+    threshold: outcome.threshold,
+    model: pre.ok ? model : null,
+    probabilities,
+    rule_version: IDEA_AUTO_OK_RULE_VERSION,
+    latency_ms: latencyMs,
+  }, now);
+  const fresh = await ideas.getIdea(env.DB, ideaId);
+  return json({
+    ok: true,
+    applied: outcome.applied,
+    auto_ok: fresh ? !!fresh.auto_ok : false,
+    choice: outcome.choice,
+    confidence: outcome.confidence,
+    reason: outcome.reason,
+    threshold: outcome.threshold,
+    judged_at: now,
+    model: pre.ok ? model : null,
+    idea: fresh ? ideas.serializeIdea(fresh) : null,
   });
 }
 

@@ -36,6 +36,7 @@ if (!msgCols.has('ask_status') || !hasDispatch || !msgCols.has('reply_policy') |
 if (!tables.has('ideas')) pendingMigrations.push('0009_ideas.sql');
 const ideaCols = tables.has('ideas') ? new Set(runSql('PRAGMA table_info(ideas)').map((r) => r.name)) : new Set();
 if (tables.has('ideas') && !ideaCols.has('claimed_via')) pendingMigrations.push('0010_idea_autostart.sql');
+if (tables.has('ideas') && !ideaCols.has('auto_ok_judge_at')) pendingMigrations.push('0014_idea_auto_ok_judge.sql');
 const routingCols = tables.has('routing_decisions') ? new Set(runSql('PRAGMA table_info(routing_decisions)').map((r) => r.name)) : new Set();
 const routingLiveMissing = tables.has('routing_decisions') && (!routingCols.has('mode') || !msgCols.has('routing_mode'));
 if (routingLiveMissing) pendingMigrations.push('0011_routing_live.sql');

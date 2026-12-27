@@ -29,6 +29,12 @@ export interface IdeaRow {
   claimed_at: string | null;
   claim_expires_at: string | null;
   claimed_via?: string | null;
+  auto_ok_judge_choice?: string | null;
+  auto_ok_judge_confidence?: number | null;
+  auto_ok_judge_reason?: string | null;
+  auto_ok_judge_at?: string | null;
+  auto_ok_judge_model?: string | null;
+  auto_ok_judge_applied?: number | null;
   idempotency_key: string | null;
   created_at: string;
   updated_at: string;
@@ -55,6 +61,14 @@ export function serializeIdea(row: IdeaRow) {
     claimed_at: row.claimed_at,
     claim_expires_at: row.claim_expires_at,
     claimed_via: row.claimed_via ?? 'manual',
+    auto_ok_judge: row.auto_ok_judge_at ? {
+      choice: row.auto_ok_judge_choice ?? null,
+      confidence: typeof row.auto_ok_judge_confidence === 'number' ? row.auto_ok_judge_confidence : null,
+      reason: row.auto_ok_judge_reason ?? '',
+      at: row.auto_ok_judge_at,
+      model: row.auto_ok_judge_model ?? null,
+      applied: !!row.auto_ok_judge_applied,
+    } : null,
     idempotency_key: row.idempotency_key,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -363,6 +377,34 @@ export async function updateIdeaFields(
   binds.push(nowIso);
   binds.push(id);
   await db.prepare(`UPDATE ideas SET ${sets.join(', ')} WHERE id = ?`).bind(...binds).run();
+}
+
+export async function recordIdeaAutoOkJudge(
+  db: D1Database,
+  input: {
+    id: string;
+    choice: string | null;
+    confidence: number | null;
+    reason: string;
+    at: string;
+    model: string | null;
+    applied: boolean;
+  },
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE ideas
+          SET auto_ok_judge_choice = ?, auto_ok_judge_confidence = ?, auto_ok_judge_reason = ?,
+              auto_ok_judge_at = ?, auto_ok_judge_model = ?, auto_ok_judge_applied = ?,
+              auto_ok = CASE WHEN ? = 1 THEN 1 ELSE auto_ok END,
+              updated_at = ?
+        WHERE id = ?`,
+    )
+    .bind(
+      input.choice, input.confidence, input.reason, input.at, input.model,
+      input.applied ? 1 : 0, input.applied ? 1 : 0, input.at, input.id,
+    )
+    .run();
 }
 
 export async function claimIdeaAtomic(

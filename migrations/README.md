@@ -25,9 +25,12 @@ npx wrangler d1 execute muse-bus --local --file=./migrations/0011_routing_live.s
 # Existing DB already on 0011: apply 0012
 npx wrangler d1 execute muse-bus --local --file=./migrations/0012_task_gate.sql
 npm run db:migrate:gate   # remote 0012
-# Existing DB already on 0012 (current production): apply 0013
+# Existing DB already on 0012: apply 0013
 npx wrangler d1 execute muse-bus --local --file=./migrations/0013_d1_read_reduction.sql
 npx wrangler d1 execute muse-bus --remote --file=./migrations/0013_d1_read_reduction.sql
+# Existing DB already on 0013: apply 0014
+npx wrangler d1 execute muse-bus --local --file=./migrations/0014_idea_auto_ok_judge.sql
+npx wrangler d1 execute muse-bus --remote --file=./migrations/0014_idea_auto_ok_judge.sql
 
 # 3. verify schema + counts
 node scripts/preflight.mjs --remote
@@ -46,6 +49,7 @@ node scripts/smoke-runtime.mjs "$BASE" "$OWNER_TOKEN"
 | 0011 | `0011_routing_live.sql` | `messages.routing_mode/target/escalate_at` + `routing_decisions` live columns (`source/mode/fallback_reason/adjusted_*/routed_to/escalation_due_at/latency_ms`) for Phase D live routing (additive only) |
 | 0012 | `0012_task_gate.sql` | `messages.gate_status/gate_reason/gate_decision_id/gate_updated_at` + partial index for Phase E task gate (additive only) |
 | 0013 | `0013_d1_read_reduction.sql` | D1 read-reduction partial indexes (`acks(state,updated_at)`, pending approval/ask, owner discuss, open tasks, doing tasks, waiting meta, sender seq) + `bus_version` row table (additive only; no existing columns changed) |
+| 0014 | `0014_idea_auto_ok_judge.sql` | `ideas.auto_ok_judge_choice/confidence/reason/at/model/applied` for Gemini Decision auto_ok judgment logs (additive only) |
 
 ## Rollback
 

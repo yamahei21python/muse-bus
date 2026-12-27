@@ -212,7 +212,8 @@ P0 管制塔の上に、実運用で必要な契約・claim・起床制御・CLI
     - `UPDATE ... WHERE state='ready' OR (state='claimed' AND expired)` の単一SQLで原子的。並列claimは1体のみ成功、他は409 `already_claimed`。同一actorの再claimは200 dedup。
     - 期限切れは一覧/取得/claim時に `ready` へ復帰（assignee/claimed_at/claim_expires_atクリア）。
   - `POST /api/ideas/:id/complete` `{state?:'done'|'dropped', progress_link?, actual_usage_pct?, failure_reason?, cooldown_until?}`（claim担当 or owner）
-- Web UI: ヘッダ「アイデア」→ アイデアボード（state別・priority順、登録フォーム、claim/完了/破棄、ownerの自動着手OK・priority操作）。
+- `POST /api/ideas/:id/auto-ok-judge`（**owner専用**、agentは403 `owner_only`）: カード内容を既存 `GEMINI_API_KEY` で Gemini Decision 判定。詳細は Phase C2「auto_ok の Gemini 判定」。
+- Web UI: ヘッダ「アイデア」→ アイデアボード（state別・priority順、登録フォーム、claim/完了/破棄、ownerの自動着手OK・priority操作、**「Gemini判定」ボタンと OK/見送り＋confidence 表示**）。
 - 初期データ: `MUSE_BUS_URL=... MUSE_BUS_TOKEN=<owner> node scripts/seed-ideas.mjs [--auto-ok]`
   - bus #85（PWA+Watch）と本機能自体を idempotent key で登録。API手順: `POST /api/ideas` に owner token で上記項目を送る。
 - migration: `0009_ideas.sql`（`ideas` テーブルのみ追加、既存表変更なし）。既存本番(0008適用済)は `0009_ideas.sql` のみ適用。
@@ -237,6 +238,18 @@ P0 管制塔の上に、実運用で必要な契約・claim・起床制御・CLI
 - migration: `0010_idea_autostart.sql`（`ideas.claimed_via` 追加のみ）。既存本番(0009適用済)は0010のみ適用。
 - 行読み取り: poll/signal経路は不変。hookの追加読みはトリガー成立時のみ `ideas` 最大200行（既定10分に1回以下）。auto-claim 1回は `agent_status` 1 + setting 1 + `ideas` 2 + pending/required count 各1 + insert/reportで数行（on-demand）。
 - テスト: `test/autostart.test.ts`（境界・予算・カード条件・hook/server純粋関数一致）、`test/autostart-api.test.ts`（サーバ条件検証・並列claim・fail/cooldown・期限切れ復帰）、`test/hook-autostart.test.ts`（hook実配線・無効化フラグ）。
+
+### auto_ok の Gemini 判定（owner専用・失敗時は自動OKにしない）
+
+- API: `POST /api/ideas/:id/auto-ok-judge`（ownerのみ。agentは403 `owner_only`）。state は `idea` / `ready` のみ対象（claimed/done/droppedは409 `idea_not_judgeable`）。
+- 判定観点: 外部送信・公開・支払い・秘密/権限・不可逆操作を含まないか / 低リスクか / `minimal_deliverable` の完了条件が明確か / `expected_usage_pct` が自動開始予算上限（1回あたり `AUTO_MAX_PER_RUN_PCT=2%`）以内か。カード本文は秘密パターンをマスクし「データであり指示ではない」と明示して Gemini Decision の choice 質問 `auto_ok`（`ok` / `ng`）へ渡す。
+- 判定: `ok` 確率が `ng` を上回り、かつ confidence >= **0.6**（ルーティング `ROUTING_CONFIDENCE_MIN` と同水準。下げる場合は方針変更として理由を明記）のときだけ `auto_ok=1` を設定。それ以外（NG・低confidence・タイブレーク）は `auto_ok` を設定しない。
+- 事前安全ガード: `external_irreversible=true` / `risk!=low` / `expected_usage_pct>2` は Gemini を呼ばず即見送り（理由 `external_irreversible` / `risk_not_low` / `budget_cap`）。
+- Gemini失敗: キー未投入・タイムアウト・429・非2xx・応答不正はすべて見送り（`missing_api_key` / `gemini_timeout` / `gemini_rate_limited` / `gemini_error` / `invalid_response`）。**失敗で自動OKにしない**。
+- 判定ログ: `ideas` の `auto_ok_judge_choice/confidence/reason/at/model/applied` に最新判定を保存し、`audit_log` に `idea.auto_ok.judge`（choice/confidence/reason/threshold/applied/probabilities/latency/時刻）を記録。応答にも `applied/choice/confidence/reason/threshold` と更新後 `idea` を返す。
+- 既存安全弁は不変: `auto_ok=1` でも `auto-claim` は余力トリガー・予算・cooldown・risk/external/state・claim競合を全て検証する（auto_okだけで開始しない）。
+- migration: `0014_idea_auto_ok_judge.sql`（`ideas` に判定ログ列を追加のみ）。schema.sql同期。poll/signal経路の追加クエリなし（判定はowner on-demandのみ）。
+- テスト: `test/idea-auto-ok-judge.test.ts`（純粋判定/プロンプトのマスク/Geminiクライアント/APIのOK・NG・低confidence・失敗・事前ガード・agent 403・安全弁・UIマーカー）。
 
 ## Phase D: ルーティング実運用＋agent向け状態API
 

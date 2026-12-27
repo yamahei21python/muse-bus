@@ -11,6 +11,11 @@ import {
   clampRoutingTimeoutMs,
   type RoutingChoice,
 } from './routing';
+import {
+  IDEA_AUTO_OK_CRITERIA,
+  parseIdeaAutoOkDecision,
+  type IdeaAutoOkJudgment,
+} from './idea_judge';
 
 const GEMINI_DEFAULT_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -63,11 +68,23 @@ export function parseGeminiDecision(raw: unknown): GeminiJudgment | null {
   return { probabilities, confidence: a.confidence };
 }
 
-export async function callGeminiDecision(
+export type GeminiFailure =
+  | 'missing_api_key'
+  | 'gemini_timeout'
+  | 'gemini_rate_limited'
+  | 'gemini_error'
+  | 'invalid_response';
+
+export type GeminiRawResult =
+  | { ok: true; parsed: unknown }
+  | { ok: false; error: GeminiFailure };
+
+export async function callGeminiQuestion(
   env: Env,
   promptInput: string,
+  question: { name: string; instructions: string; criteria: Record<string, string> },
   opts: { fetchImpl?: typeof fetch } = {},
-): Promise<GeminiDecisionResult> {
+): Promise<GeminiRawResult> {
   const apiKey = typeof env.GEMINI_API_KEY === 'string' ? env.GEMINI_API_KEY.trim() : '';
   if (!apiKey) return { ok: false, error: 'missing_api_key' };
   const base = (env.ROUTING_GEMINI_BASE || GEMINI_DEFAULT_BASE).replace(/\/+$/, '');
@@ -91,11 +108,10 @@ export async function callGeminiDecision(
         model,
         input: promptInput,
         questions: {
-          assignee: {
+          [question.name]: {
             type: 'choice',
-            instructions:
-              'Who should handle the target message, under the assignment rules in the input?',
-            criteria: ROUTING_CRITERIA,
+            instructions: question.instructions,
+            criteria: question.criteria,
           },
         },
       }),
@@ -109,9 +125,7 @@ export async function callGeminiDecision(
     } catch {
       return { ok: false, error: 'invalid_response' };
     }
-    const judgment = parseGeminiDecision(parsed);
-    if (!judgment) return { ok: false, error: 'invalid_response' };
-    return { ok: true, value: judgment };
+    return { ok: true, parsed };
   } catch (err) {
     const aborted =
       controller.signal.aborted ||
@@ -120,4 +134,52 @@ export async function callGeminiDecision(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function callGeminiDecision(
+  env: Env,
+  promptInput: string,
+  opts: { fetchImpl?: typeof fetch } = {},
+): Promise<GeminiDecisionResult> {
+  const raw = await callGeminiQuestion(
+    env,
+    promptInput,
+    {
+      name: 'assignee',
+      instructions:
+        'Who should handle the target message, under the assignment rules in the input?',
+      criteria: ROUTING_CRITERIA,
+    },
+    opts,
+  );
+  if (!raw.ok) return raw;
+  const judgment = parseGeminiDecision(raw.parsed);
+  if (!judgment) return { ok: false, error: 'invalid_response' };
+  return { ok: true, value: judgment };
+}
+
+export type IdeaAutoOkGeminiResult =
+  | { ok: true; value: IdeaAutoOkJudgment }
+  | { ok: false; error: GeminiFailure };
+
+export async function callGeminiIdeaAutoOk(
+  env: Env,
+  promptInput: string,
+  opts: { fetchImpl?: typeof fetch } = {},
+): Promise<IdeaAutoOkGeminiResult> {
+  const raw = await callGeminiQuestion(
+    env,
+    promptInput,
+    {
+      name: 'auto_ok',
+      instructions:
+        'Should this idea card be approved for unattended auto-start under the owner policy and safety criteria?',
+      criteria: IDEA_AUTO_OK_CRITERIA,
+    },
+    opts,
+  );
+  if (!raw.ok) return raw;
+  const judgment = parseIdeaAutoOkDecision(raw.parsed);
+  if (!judgment) return { ok: false, error: 'invalid_response' };
+  return { ok: true, value: judgment };
 }

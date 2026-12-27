@@ -1262,6 +1262,10 @@ export function renderAppHtml(): string {
         html += '<div class="iTitle">' + esc(i.title) + ' <span class="badge">P' + esc(String(i.priority)) + '</span> <span class="badge">' + esc(i.risk) + '</span>';
         if (i.state === 'claimed' && i.claim_expires_at) html += ' <span class="badge">期限 ' + esc(fmtDateTime(i.claim_expires_at)) + '</span>';
         if (i.auto_ok) html += ' <span class="ideaFlag ok">自動着手OK</span>';
+        if (i.auto_ok_judge) {
+          var j0 = i.auto_ok_judge;
+          html += ' <span class="ideaFlag ' + (j0.applied ? 'ok' : 'warn') + '">Gemini: ' + (j0.applied ? 'OK' : '見送り') + (j0.confidence != null ? ' ' + esc(Number(j0.confidence).toFixed(2)) : '') + '</span>';
+        }
         if (i.external_irreversible) html += ' <span class="ideaFlag warn">対外・不可逆</span>';
         html += '</div>';
         html += '<div class="iRow muted">id: ' + esc(i.id) + ' · 作成: ' + esc(displayName(i.created_by)) + ' · 担当: ' + esc(i.assignee_id ? displayName(i.assignee_id) : 'なし') + ' · 予想消費: ' + esc(String(i.expected_usage_pct)) + '%' + (i.actual_usage_pct != null ? ' · 実消費: ' + esc(String(i.actual_usage_pct)) + '%' : '') + '</div>';
@@ -1270,6 +1274,10 @@ export function renderAppHtml(): string {
         if (i.progress_link) html += '<div class="iText"><b>進捗・成果:</b> ' + esc(i.progress_link) + '</div>';
         if (i.failure_reason) html += '<div class="iText"><b>失敗理由:</b> ' + esc(i.failure_reason) + '</div>';
         if (i.cooldown_until) html += '<div class="iText"><b>cooldown:</b> ' + esc(fmtDateTime(i.cooldown_until)) + '</div>';
+        if (i.auto_ok_judge) {
+          var j = i.auto_ok_judge;
+          html += '<div class="iText"><b>Gemini判定:</b> ' + (j.applied ? 'OK' : '見送り') + ' / confidence ' + (j.confidence != null ? esc(Number(j.confidence).toFixed(2)) : '-') + ' / 理由 ' + esc(j.reason || '-') + ' · ' + esc(fmtDateTime(j.at)) + '</div>';
+        }
         html += '<div class="iActions">';
         if (i.state === 'ready') html += '<button data-idea-action="claim" data-id="' + esc(i.id) + '">claim</button>';
         if (i.state === 'claimed') html += '<button data-idea-action="complete" data-state="done" data-id="' + esc(i.id) + '">完了</button> <button data-idea-action="complete" data-state="dropped" data-id="' + esc(i.id) + '" class="danger">破棄</button>';
@@ -1277,6 +1285,9 @@ export function renderAppHtml(): string {
         if (i.state !== 'done' && i.state !== 'dropped') {
           html += ' <select data-idea-priority data-id="' + esc(i.id) + '"><option value="0"' + (i.priority === 0 ? ' selected' : '') + '>P0</option><option value="1"' + (i.priority === 1 ? ' selected' : '') + '>P1</option><option value="2"' + (i.priority === 2 ? ' selected' : '') + '>P2</option></select>';
           html += ' <button data-idea-action="auto" data-id="' + esc(i.id) + '" data-next="' + (i.auto_ok ? '0' : '1') + '">' + (i.auto_ok ? '自動OK解除' : '自動着手OKにする') + '</button>';
+        }
+        if (i.state === 'idea' || i.state === 'ready') {
+          html += ' <button data-idea-action="judge" data-id="' + esc(i.id) + '" title="Gemini Decisionでauto_okを判定（owner専用・迷うカードは見送り）">Gemini判定</button>';
         }
         html += '</div></div>';
       });
@@ -1310,6 +1321,8 @@ export function renderAppHtml(): string {
         await api('/api/ideas/' + encodeURIComponent(id) + '/complete', { method: 'POST', body: body });
       } else if (action === 'auto') {
         await api('/api/ideas/' + encodeURIComponent(id), { method: 'PATCH', body: { auto_ok: btn.getAttribute('data-next') === '1' } });
+      } else if (action === 'judge') {
+        await api('/api/ideas/' + encodeURIComponent(id) + '/auto-ok-judge', { method: 'POST', body: {} });
       }
       await loadIdeas();
     } catch (e) { window.alert(e.message); }

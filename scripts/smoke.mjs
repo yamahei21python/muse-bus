@@ -784,6 +784,8 @@ async function main() {
   check('idea: agent cannot set auto_ok (403 owner_only)', ideaAgentAuto.status === 403 && ideaAgentAuto.json.error === 'owner_only', ideaAgentAuto.json);
   const ideaAgentPriority = await call('PATCH', `/api/ideas/${ideaId}`, { token: MAC, body: { priority: 2 } });
   check('idea: agent cannot set priority (403 owner_only)', ideaAgentPriority.status === 403 && ideaAgentPriority.json.error === 'owner_only', ideaAgentPriority.json);
+  const ideaAgentJudge = await call('POST', `/api/ideas/${ideaId}/auto-ok-judge`, { token: MAC, body: {} });
+  check('idea: agent cannot run Gemini auto_ok judge (403 owner_only)', ideaAgentJudge.status === 403 && ideaAgentJudge.json.error === 'owner_only', ideaAgentJudge.json);
   const ideaOwnerReady = await call('PATCH', `/api/ideas/${ideaId}`, { token: ownerToken, body: { state: 'ready', auto_ok: true, priority: 2 } });
   check('idea: owner sets ready/auto_ok/priority', ideaOwnerReady.status === 200 && ideaOwnerReady.json.idea.state === 'ready' && ideaOwnerReady.json.idea.auto_ok === true && ideaOwnerReady.json.idea.priority === 2, ideaOwnerReady.json);
   const [ideaClaimA, ideaClaimB] = await Promise.all([
@@ -799,7 +801,7 @@ async function main() {
   check('idea: list returns cards + state counts', ideasList.status === 200 && Array.isArray(ideasList.json.ideas) && !!ideasList.json.counts && ideasList.json.ideas.some((i) => i.id === ideaId), ideasList.json && ideasList.json.counts);
   const appIdeasRes = await call('GET', '/app', { raw: true });
   const appIdeasText = await appIdeasRes.res.text();
-  check('idea: dashboard UI served', appIdeasRes.status === 200 && appIdeasText.includes('id="ideasPane"') && appIdeasText.includes('id="ideasBtn"') && appIdeasText.includes('ideaCard'));
+  check('idea: dashboard UI served', appIdeasRes.status === 200 && appIdeasText.includes('id="ideasPane"') && appIdeasText.includes('id="ideasBtn"') && appIdeasText.includes('ideaCard') && appIdeasText.includes('Gemini判定') && appIdeasText.includes('auto-ok-judge'));
 
 
   // --- Phase C2: automatic start server validation ---
