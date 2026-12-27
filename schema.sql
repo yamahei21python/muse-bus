@@ -343,6 +343,12 @@ CREATE TABLE IF NOT EXISTS ideas (
   claimed_at TEXT,
   claim_expires_at TEXT,
   claimed_via TEXT NOT NULL DEFAULT 'manual' CHECK (claimed_via IN ('manual', 'auto')),
+  auto_ok_judge_choice TEXT,
+  auto_ok_judge_confidence REAL,
+  auto_ok_judge_reason TEXT NOT NULL DEFAULT '',
+  auto_ok_judge_at TEXT,
+  auto_ok_judge_model TEXT,
+  auto_ok_judge_applied INTEGER NOT NULL DEFAULT 0 CHECK (auto_ok_judge_applied IN (0, 1)),
   idempotency_key TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
