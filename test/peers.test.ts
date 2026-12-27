@@ -31,15 +31,21 @@ describe('buildPeerStatusView (limited agent peer status)', () => {
     expect(Object.keys(view!).sort()).toEqual(
       [
         'id',
+        'last_seen_at',
         'last_success_at',
         'next_planned_at',
         'state',
+        'unread_by_channel',
+        'unread_total',
         'usage_reported_at',
         'usage_stale',
         'weekly_remaining_pct',
         'weekly_reset_at',
       ].sort(),
     );
+    expect(view!.last_seen_at).toBeNull();
+    expect(view!.unread_total).toBe(0);
+    expect(view!.unread_by_channel).toEqual([]);
     expect(view!.state).toBe('alive');
     expect(view!.weekly_remaining_pct).toBeCloseTo(76.6, 5);
     expect(view!.weekly_reset_at).toBe('2027-01-01T00:00:00.000Z');
@@ -61,6 +67,27 @@ describe('buildPeerStatusView (limited agent peer status)', () => {
     const unknown = buildPeerStatusView({ id: 'muse-new', role: 'muse', revoked_at: null }, null, NOW);
     expect(unknown!.state).toBe('unknown');
     expect(unknown!.weekly_remaining_pct).toBeNull();
+  });
+
+  it('exposes last_seen_at + per-channel unread summary without cursor values', () => {
+    const view = buildPeerStatusView({ id: 'muse-x', role: 'muse', revoked_at: null }, status(), NOW, {
+      lastSeenAt: '2026-12-27T02:59:30.000Z',
+      unreadTotal: 4,
+      unreadByChannel: [
+        { channel_id: 'general', unread: 3 },
+        { channel_id: 'tools', unread: 1 },
+      ],
+    });
+    expect(view!.last_seen_at).toBe('2026-12-27T02:59:30.000Z');
+    expect(view!.unread_total).toBe(4);
+    expect(view!.unread_by_channel).toEqual([
+      { channel_id: 'general', unread: 3 },
+      { channel_id: 'tools', unread: 1 },
+    ]);
+    const serialized = JSON.stringify(view);
+    for (const forbidden of ['last_seq', 'cursor', '"body"', 'note']) {
+      expect(serialized).not.toContain(forbidden);
+    }
   });
 
   it('excludes owner and revoked agents', () => {

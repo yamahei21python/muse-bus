@@ -11,7 +11,7 @@ node scripts/preflight.mjs --remote
 ```
 
 Review:
-- `schema.pending_migrations`: expected `[0010_idea_autostart.sql]` on current main (0009 applied); before Phase C2 it was `[0009_ideas.sql]`.
+- `schema.pending_migrations`: expected `[0011_routing_live.sql]` on current main (0010 applied); before Phase D it was `[0010_idea_autostart.sql]`.
 - `baseline.doing_tasks` / `baseline.pending_approvals`: record for post-migration comparison.
 - `anomalies`: must be empty after migrations; before migration only migration-related gaps are expected.
 - After `0008`, `dispatches.doing_without_active_dispatch` / `done_with_active_dispatch` / `done_without_dispatch_row` must be 0.
@@ -20,9 +20,9 @@ Review:
 ## 2. Backup + restore rehearsal (before touching remote)
 
 ```sh
-npx wrangler d1 export muse-bus --remote --output="./muse-bus-backup-pre-0010-$(date +%Y%m%d%H%M%S).sql"
+npx wrangler d1 export muse-bus --remote --output="./muse-bus-backup-pre-0011-$(date +%Y%m%d%H%M%S).sql"
 # Rehearse restore into a scratch local persistence (does not touch remote or local dev DB):
-npx wrangler d1 execute muse-bus --local --persist-to ./tmp-restore-d1 --file="./muse-bus-backup-pre-0010-<timestamp>.sql"
+npx wrangler d1 execute muse-bus --local --persist-to ./tmp-restore-d1 --file="./muse-bus-backup-pre-0011-<timestamp>.sql"
 npx wrangler d1 execute muse-bus --local --persist-to ./tmp-restore-d1 --json \
   --command "SELECT COUNT(*) AS messages FROM messages; SELECT COUNT(*) AS tasks FROM messages WHERE type='task';"
 rm -rf ./tmp-restore-d1
@@ -36,8 +36,17 @@ npx wrangler d1 execute muse-bus --remote --file=./migrations/0008_runtime_p0.sq
 npx wrangler d1 execute muse-bus --remote --file=./migrations/0009_ideas.sql
 # Phase C2 on a DB that already has 0009:
 npx wrangler d1 execute muse-bus --remote --file=./migrations/0010_idea_autostart.sql
+# Phase D on a DB that already has 0010:
+npx wrangler d1 execute muse-bus --remote --file=./migrations/0011_routing_live.sql
 node scripts/preflight.mjs --remote   # expect pending_migrations=[] and anomalies=[]
 ```
+
+## 3b. Phase D live routing key (owner operation; optional)
+
+- `GEMINI_API_KEY` is a Worker secret owned by the bus (`wrangler secret put GEMINI_API_KEY`). Agent-side keys and `scripts/routing-judge.py` are retired.
+- Missing key / timeout / 429 / 5xx / invalid response = routing fallback; every agent wakes as before. Message delivery never fails because of routing.
+- Kill switches: `POST /api/control/routing {"enabled":false}` (owner token, immediate, persisted in D1 `settings.routing_enabled`) or env `ROUTING_ENABLED=0/off`. While disabled new messages skip Gemini and record `fallback_reason=routing_disabled`; already routed messages wake everyone immediately.
+- Optional constants: `ROUTING_MODEL` (default `gemini-decision-2`), `ROUTING_TIMEOUT_MS` (default 2000), `ROUTING_ESCALATION_MS` (default 300000 = 5 min). Do not put the key in repo/logs/bus messages.
 
 ## 4. Owner notification secrets (optional but recommended)
 
@@ -91,4 +100,5 @@ Rollback steps:
 
 - `RETENTION_DAYS` (default 90), `CAPACITY_WARN_MESSAGES` (default 100000), `CAPACITY_WARN_ARTIFACT_BYTES` (default 1GiB).
 - `GET /api/capacity` (owner) or `node cli/muse.mjs capacity` reports message/artifact/audit counts, oldest entry, alerts.
-- Ask metrics: `GET /api/metrics` (ask response avg/p50/p95, stale_working, agent_stale, claims, shadow routing fallback/match from `audit_log` routing/shadow actions when present).
+- Ask metrics: `GET /api/metrics` (ask response avg/p50/p95, stale_working, agent_stale, claims, routing fallback/match from `audit_log` `routing.live` / legacy `routing.shadow` actions when present).
+- Live routing comparison: `GET /api/routing?limit=100` returns per-message raw probabilities/choice, adjusted scores, `fallback_reason`, `routed_to`, `mode` (`live`/`shadow`) and `live_stats.fallback_reasons`. Toggle check: `GET /api/control/routing` (owner).

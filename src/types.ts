@@ -13,6 +13,13 @@ export interface Env {
   RETENTION_DAYS?: string;
   CAPACITY_WARN_MESSAGES?: string;
   CAPACITY_WARN_ARTIFACT_BYTES?: string;
+  // Phase D live routing (keys are Worker secrets, never committed/stored in D1).
+  GEMINI_API_KEY?: string;
+  ROUTING_ENABLED?: string;
+  ROUTING_MODEL?: string;
+  ROUTING_TIMEOUT_MS?: string;
+  ROUTING_ESCALATION_MS?: string;
+  ROUTING_GEMINI_BASE?: string;
 }
 
 export interface AgentRow {
@@ -71,6 +78,9 @@ export interface MessageRow {
   superseded_by?: string | null;
   pinned_at?: string | null;
   pinned_by?: string | null;
+  routing_mode?: 'single' | 'none' | 'broadcast' | string | null;
+  routing_target?: string | null;
+  routing_escalate_at?: string | null;
   idempotency_key: string;
   meta: string;
   created_at: string;
@@ -152,6 +162,15 @@ export interface RoutingDecisionRow {
   context_from_seq: number | null;
   context_to_seq: number | null;
   created_at: string;
+  source?: string | null;
+  mode?: string | null;
+  fallback_reason?: string | null;
+  adjusted_scores?: string | null;
+  adjusted_choice?: string | null;
+  adjusted_margin?: number | null;
+  routed_to?: string | null;
+  escalation_due_at?: string | null;
+  latency_ms?: number | null;
 }
 
 export interface MessageClaimRow {

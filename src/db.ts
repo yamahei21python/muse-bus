@@ -19,6 +19,7 @@ import type {
 } from './types';
 import type { AckState, MessageType, ReplyPolicy, TaskStatus, WorkerDoneOutcome } from './validate';
 import { computeSilentDeath } from './validate';
+import { routingWakeEligible } from './routing';
 import {
   computeChannelStates,
   evaluateStaleWorking,
@@ -420,6 +421,96 @@ export async function isPaused(db: D1Database): Promise<boolean> {
   return (await getSetting(db, 'agents_paused')) === '1';
 }
 
+// Signal / receive path control read: one query for both flags. Default DB
+// has only agents_paused (1 row, same as isPaused); the routing_enabled row
+// only exists after the owner toggle has been used (1 extra row).
+export async function getControlSettings(
+  db: D1Database,
+): Promise<{ paused: boolean; routingEnabledSetting: string | null }> {
+  const res = await db
+    .prepare("SELECT key, value FROM settings WHERE key IN ('agents_paused', 'routing_enabled')")
+    .all<{ key: string; value: string }>();
+  let paused = false;
+  let routingEnabledSetting: string | null = null;
+  for (const row of res.results) {
+    if (row.key === 'agents_paused') paused = row.value === '1';
+    else if (row.key === 'routing_enabled') routingEnabledSetting = row.value;
+  }
+  return { paused, routingEnabledSetting };
+}
+
+export async function listAgentStates(db: D1Database): Promise<AgentStateRow[]> {
+  const res = await db.prepare('SELECT * FROM agent_state').all<AgentStateRow>();
+  return res.results;
+}
+
+// Peer unread summary (Phase D, /api/peers on-demand): caller-visible active
+// channels only, latest message seq per channel (no bodies/cursors).
+export async function getVisibleChannelLatestSeqs(
+  db: D1Database,
+  agentId: string,
+): Promise<Array<{ channel_id: string; latest_seq: number }>> {
+  const res = await db
+    .prepare(
+      `SELECT c.id AS channel_id,
+         (SELECT COALESCE(MAX(m.seq), 0) FROM messages m
+           WHERE m.channel_id = c.id AND m.deleted_at IS NULL) AS latest_seq
+       FROM channels c
+       WHERE ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}
+       ORDER BY c.id ASC`,
+    )
+    .bind(agentId)
+    .all<{ channel_id: string; latest_seq: number }>();
+  return res.results.map((r) => ({ channel_id: r.channel_id, latest_seq: Number(r.latest_seq ?? 0) }));
+}
+
+export async function listVisibleChannelCursors(
+  db: D1Database,
+  agentId: string,
+): Promise<Array<{ agent_id: string; channel_id: string; last_seq: number }>> {
+  const res = await db
+    .prepare(
+      `SELECT cu.agent_id, cu.channel_id, cu.last_seq
+       FROM cursors cu
+       JOIN channels c ON c.id = cu.channel_id
+       WHERE ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}`,
+    )
+    .bind(agentId)
+    .all<{ agent_id: string; channel_id: string; last_seq: number }>();
+  return res.results.map((r) => ({
+    agent_id: r.agent_id,
+    channel_id: r.channel_id,
+    last_seq: Number(r.last_seq ?? 0),
+  }));
+}
+
+export async function updateMessageRoutingEscalation(
+  db: D1Database,
+  messageId: string,
+  escalateAt: string | null,
+): Promise<void> {
+  await db
+    .prepare('UPDATE messages SET routing_escalate_at = ? WHERE id = ?')
+    .bind(escalateAt, messageId)
+    .run();
+}
+
+export async function listRecentChannelMessages(
+  db: D1Database,
+  channelId: string,
+  limit = 10,
+): Promise<MessageRow[]> {
+  const res = await db
+    .prepare(
+      `SELECT * FROM messages
+        WHERE channel_id = ? AND deleted_at IS NULL
+        ORDER BY seq DESC LIMIT ?`,
+    )
+    .bind(channelId, Math.max(1, Math.min(50, limit)))
+    .all<MessageRow>();
+  return res.results.reverse();
+}
+
 // --- messages ---
 
 export async function getMessage(db: D1Database, id: string): Promise<MessageRow | null> {
@@ -450,6 +541,9 @@ export interface InsertMessageInput {
   approval_status: string | null;
   ask_status?: string | null;
   reply_policy?: ReplyPolicy | null;
+  routing_mode?: string | null;
+  routing_target?: string | null;
+  routing_escalate_at?: string | null;
   idempotency_key: string;
   meta: string;
   created_at: string;
@@ -464,8 +558,8 @@ export async function insertMessageIfNew(
       // channel_seq is assigned inside the same statement (channel max+1),
       // so concurrent inserts cannot take the same per-channel number; the
       // unique (channel_id, channel_seq) index is the backstop.
-      `INSERT INTO messages (id, channel_id, sender_id, type, priority, thread_id, body, assignee_id, task_status, approval_status, ask_status, reply_policy, idempotency_key, meta, created_at, channel_seq)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      `INSERT INTO messages (id, channel_id, sender_id, type, priority, thread_id, body, assignee_id, task_status, approval_status, ask_status, reply_policy, routing_mode, routing_target, routing_escalate_at, idempotency_key, meta, created_at, channel_seq)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
               (SELECT COALESCE(MAX(channel_seq), 0) + 1 FROM messages WHERE channel_id = ?)
        ON CONFLICT(sender_id, idempotency_key) DO NOTHING`,
     )
@@ -482,6 +576,9 @@ export async function insertMessageIfNew(
       input.approval_status,
       input.ask_status ?? null,
       input.reply_policy ?? null,
+      input.routing_mode ?? null,
+      input.routing_target ?? null,
+      input.routing_escalate_at ?? null,
       input.idempotency_key,
       input.meta,
       input.created_at,
@@ -1169,7 +1266,11 @@ export interface SignalSnapshot {
   update_items: Array<{ seq: number; message_id: string; reason: string; importance: string; message_seq: number | null }>;
 }
 
-export async function getSignalSnapshot(db: D1Database, agentId: string): Promise<SignalSnapshot> {
+export async function getSignalSnapshot(
+  db: D1Database,
+  agentId: string,
+  opts: { nowMs?: number; routingEnabled?: boolean } = {},
+): Promise<SignalSnapshot> {
   // D1 bills rows read, and agents poll this every ~15s: never join the whole
   // messages table. Correlated subqueries on idx_messages_channel_seq read
   // only rows past the agent's cursor (plus the latest row per channel).
@@ -1224,6 +1325,8 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
   // (JOIN + ORDER BY priority) scanned the whole messages table per poll.
   const unreadChannels = channelRows.results.filter((r) => Number(r.unread ?? 0) > 0);
   const itemRows: Array<Record<string, unknown>> = [];
+  const routingEnabled = opts.routingEnabled ?? true;
+  const routingNowMs = opts.nowMs ?? Date.now();
   if (unreadChannels.length > 0) {
     for (const r of unreadChannels) {
       const res = await db
@@ -1231,14 +1334,34 @@ export async function getSignalSnapshot(db: D1Database, agentId: string): Promis
           `SELECT m.id, m.seq, m.channel_id,
               CASE WHEN m.ask_status IS NOT NULL THEN 'ask' ELSE m.type END AS type,
               m.priority, m.sender_id, m.thread_id, m.assignee_id, m.created_at,
-              COALESCE(m.reply_policy, CASE m.type WHEN 'notify' THEN 'required' WHEN 'discuss' THEN 'optional' ELSE 'required' END) AS reply_policy
+              COALESCE(m.reply_policy, CASE m.type WHEN 'notify' THEN 'required' WHEN 'discuss' THEN 'optional' ELSE 'required' END) AS reply_policy,
+              m.routing_mode, m.routing_target, m.routing_escalate_at
            FROM messages m
            WHERE m.channel_id = ? AND m.seq > ? AND m.deleted_at IS NULL AND m.sender_id != ? AND m.superseded_by IS NULL
            ORDER BY m.seq ASC`,
         )
         .bind(r.channel_id, Number(r.cursor ?? 0), agentId)
         .all<Record<string, unknown>>();
-      itemRows.push(...res.results);
+      for (const row of res.results) {
+        // Phase D: routed messages only wake the target; others stay unread
+        // (no extra query, no extra rows — routing columns ride this SELECT).
+        if (
+          !routingWakeEligible(
+            {
+              routing_mode: row.routing_mode as string | null | undefined,
+              routing_target: row.routing_target as string | null | undefined,
+              routing_escalate_at: row.routing_escalate_at as string | null | undefined,
+            },
+            agentId,
+            routingNowMs,
+            routingEnabled,
+          )
+        ) {
+          continue;
+        }
+        const { routing_mode: _rm, routing_target: _rt, routing_escalate_at: _re, ...clean } = row;
+        itemRows.push(clean);
+      }
     }
     itemRows.sort(
       (a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0) || Number(a.seq ?? 0) - Number(b.seq ?? 0),
@@ -2256,6 +2379,15 @@ export function serializeRoutingDecision(row: RoutingDecisionRow) {
   } catch {
     probabilities = {};
   }
+  let adjustedScores: Record<string, number> | null = null;
+  if (row.adjusted_scores) {
+    try {
+      const parsed = JSON.parse(row.adjusted_scores);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) adjustedScores = parsed as Record<string, number>;
+    } catch {
+      adjustedScores = null;
+    }
+  }
   return {
     message_id: row.message_id,
     judged_by: row.judged_by,
@@ -2269,6 +2401,15 @@ export function serializeRoutingDecision(row: RoutingDecisionRow) {
     context_from_seq: row.context_from_seq,
     context_to_seq: row.context_to_seq,
     created_at: row.created_at,
+    source: row.source ?? 'agent',
+    mode: row.mode ?? 'shadow',
+    fallback_reason: row.fallback_reason ?? null,
+    adjusted_scores: adjustedScores,
+    adjusted_choice: row.adjusted_choice ?? null,
+    adjusted_margin: row.adjusted_margin ?? null,
+    routed_to: row.routed_to ?? null,
+    escalation_due_at: row.escalation_due_at ?? null,
+    latency_ms: row.latency_ms ?? null,
   };
 }
 
@@ -2284,12 +2425,17 @@ export async function insertRoutingDecisionIfNew(db: D1Database, row: RoutingDec
     .prepare(
       `INSERT OR IGNORE INTO routing_decisions
          (message_id, judged_by, model, rule_version, choice, probabilities, confidence, margin, fallback,
-          context_from_seq, context_to_seq, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          context_from_seq, context_to_seq, created_at,
+          source, mode, fallback_reason, adjusted_scores, adjusted_choice, adjusted_margin, routed_to,
+          escalation_due_at, latency_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       row.message_id, row.judged_by, row.model, row.rule_version, row.choice, row.probabilities,
       row.confidence, row.margin, row.fallback, row.context_from_seq, row.context_to_seq, row.created_at,
+      row.source ?? 'agent', row.mode ?? 'shadow', row.fallback_reason ?? null, row.adjusted_scores ?? null,
+      row.adjusted_choice ?? null, row.adjusted_margin ?? null, row.routed_to ?? null,
+      row.escalation_due_at ?? null, row.latency_ms ?? null,
     )
     .run();
   return Number(res.meta?.changes ?? 0) > 0;

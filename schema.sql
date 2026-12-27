@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS messages (
   superseded_by TEXT,
   pinned_at TEXT,
   pinned_by TEXT,
+  -- Phase D live routing: NULL = legacy broadcast.
+  routing_mode TEXT,
+  routing_target TEXT,
+  routing_escalate_at TEXT,
   idempotency_key TEXT NOT NULL,
   meta TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
@@ -184,8 +188,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
   detail TEXT NOT NULL DEFAULT '{}'
 );
 
--- Gemini Decision shadow routing: one judgment per message (first judge
--- wins). Records only; wake/notify behaviour is unchanged in shadow mode.
+-- Gemini Decision routing: one judgment per message.
+-- mode='shadow' rows are legacy/agent-judge compatibility records that never
+-- affect wake behaviour; mode='live' rows are computed server-side at message
+-- receipt and may route wakeups to a single agent.
 CREATE TABLE IF NOT EXISTS routing_decisions (
   message_id TEXT PRIMARY KEY REFERENCES messages(id),
   judged_by TEXT NOT NULL REFERENCES agents(id),
@@ -198,7 +204,16 @@ CREATE TABLE IF NOT EXISTS routing_decisions (
   fallback INTEGER NOT NULL DEFAULT 0 CHECK (fallback IN (0, 1)),
   context_from_seq INTEGER,
   context_to_seq INTEGER,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'agent',
+  mode TEXT NOT NULL DEFAULT 'shadow',
+  fallback_reason TEXT,
+  adjusted_scores TEXT,
+  adjusted_choice TEXT,
+  adjusted_margin REAL,
+  routed_to TEXT,
+  escalation_due_at TEXT,
+  latency_ms INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS task_dispatches (
