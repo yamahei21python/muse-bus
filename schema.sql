@@ -296,6 +296,7 @@ CREATE TABLE IF NOT EXISTS ideas (
   cooldown_until TEXT,
   claimed_at TEXT,
   claim_expires_at TEXT,
+  claimed_via TEXT NOT NULL DEFAULT 'manual' CHECK (claimed_via IN ('manual', 'auto')),
   idempotency_key TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL

@@ -13,6 +13,7 @@
 // Flags: --interval 15 --jitter 3 --once --dry-run --verbose --usage-cmd "..." --usage-interval-min 30
 
 import { spawn, spawnSync } from 'node:child_process';
+import { evaluateAutoStartTriggers, decideAutoStart } from './autostart.mjs';
 
 function parseArgs(argv) {
   const out = {};
@@ -47,6 +48,11 @@ const wakeCmd = String(args['wake-cmd'] || process.env.MUSE_WAKE_CMD || '');
 // that scripts/report-usage.py already parses (no new external fetch).
 const usageCmd = String(args['usage-cmd'] || process.env.MUSE_USAGE_CMD || 'subscription-status status');
 const usageIntervalMin = Math.max(1, Number(args['usage-interval-min'] || process.env.MUSE_USAGE_INTERVAL_MIN || 30));
+// Phase C2 automatic start: disable with MUSE_AUTO_START=0/off or --no-auto-start.
+const autoStartDisabled =
+  args['no-auto-start'] === true ||
+  /^(0|false|off|no|disabled)$/i.test(String(args['auto-start'] ?? process.env.MUSE_AUTO_START ?? '1'));
+const autoStartIntervalMin = Math.max(1, Number(args['auto-start-interval-min'] || process.env.MUSE_AUTO_START_INTERVAL_MIN || 10));
 const once = args.once === true || args.once === 'true';
 const dryRun = args['dry-run'] === true || args['dry-run'] === 'true';
 const verbose = args.verbose === true || args.verbose === 'true';
@@ -193,7 +199,7 @@ function clearDebounce() {
   }
 }
 
-function runWake(signal, wakeReason) {
+function runWake(signal, wakeReason, extraEnv) {
   if (!wakeCmd) {
     log('signal changed but --wake-cmd is not configured; skipping wake');
     lastWokeKey = signal.key;
@@ -218,6 +224,7 @@ function runWake(signal, wakeReason) {
     MUSE_REQUIRED_ACKS: String(signal.required_acks ?? 0),
     MUSE_UPDATES: String(signal.updates ?? 0),
     MUSE_HIGHEST_PRIORITY: String(signal.highest_priority ?? ''),
+    ...(extraEnv || {}),
   };
   const logPromise = recordWake(signal, wakeReason);
   return new Promise((resolve) => {
@@ -296,6 +303,51 @@ function maybeWake(signal, opts = {}) {
   return runWake(signal, 'legacy');
 }
 
+
+let lastAutoAttempt = 0;
+
+async function maybeAutoStart(signal, usage, nowMs) {
+  if (dryRun || autoStartDisabled || stopping) return null;
+  const base = {
+    nowMs,
+    paused: !!signal.paused,
+    pendingTasks: Number(signal.pending_tasks || 0),
+    requiredAcks: Number(signal.required_acks || 0),
+    usage,
+  };
+  const pre = evaluateAutoStartTriggers(base);
+  if (!pre.ok) {
+    if (verbose && pre.reason !== 'usage_unavailable') log(`auto-start: trigger off (${pre.reason})`);
+    return null;
+  }
+  if (lastAutoAttempt && nowMs - lastAutoAttempt < autoStartIntervalMin * 60 * 1000) return null;
+  lastAutoAttempt = nowMs;
+  try {
+    // On-demand, bounded candidate fetch (not on every poll).
+    const data = await httpJson('GET', '/api/ideas?limit=200');
+    const decision = decideAutoStart({ ...base, agentId: agent, ideas: data.ideas || [] });
+    if (!decision.ok) {
+      if (verbose) log(`auto-start: skip (${decision.reason})`);
+      return null;
+    }
+    const res = await httpJson('POST', `/api/ideas/${encodeURIComponent(decision.idea.id)}/auto-claim`, {});
+    const idea = res.idea || {};
+    log(`auto-start: claimed ${idea.id || decision.idea.id} remaining=${pre.remaining_pct}% cap=${pre.budget.cap_pct}% reset=${pre.reset_at}`);
+    if (!res.deduplicated) {
+      await runWake(signal, 'auto-start', {
+        MUSE_AUTO_IDEA_ID: String(idea.id || decision.idea.id),
+        MUSE_AUTO_IDEA_TITLE: String(idea.title || decision.idea.title || ''),
+        MUSE_AUTO_IDEA_JSON: JSON.stringify(idea),
+        MUSE_AUTO_IDEA_RESET_AT: String(pre.reset_at),
+      });
+    }
+    return { ok: true, idea };
+  } catch (err) {
+    if (verbose) log(`auto-start failed: ${err.message}`);
+    return null;
+  }
+}
+
 function nextSleepMs() {
   const base = intervalSec * 1000;
   const jitter = Math.floor(Math.random() * (jitterSec * 1000 + 1));
@@ -315,6 +367,7 @@ async function pollOnce() {
   const sleepMs = nextSleepMs();
   const nextPlannedAt = new Date(now + sleepMs).toISOString();
 
+  const usage = dryRun ? null : currentUsage(now);
   if (!dryRun) {
     try {
       const hbBody = {
@@ -322,7 +375,6 @@ async function pollOnce() {
         next_planned_at: nextPlannedAt,
         interval_ms: Math.round(intervalSec * 1000),
       };
-      const usage = currentUsage(now);
       if (usage) hbBody.usage = usage;
       await httpJson('POST', '/api/heartbeat', hbBody);
     } catch (err) {
@@ -338,8 +390,10 @@ async function pollOnce() {
     return { ok: true, sleepMs, signal };
   }
 
+  const autoPromise = maybeAutoStart(signal, usage, now);
   const wakePromise = maybeWake(signal, { immediate: once });
-  if (once) await wakePromise;
+  if (once) await Promise.all([wakePromise, autoPromise]);
+  else autoPromise.catch(() => {});
   return { ok: true, sleepMs, signal };
 }
 

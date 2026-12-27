@@ -11,7 +11,7 @@ node scripts/preflight.mjs --remote
 ```
 
 Review:
-- `schema.pending_migrations`: expected `[0009_ideas.sql]` on current main (0008 applied); before Phase B it was `[0008_runtime_p0.sql]`.
+- `schema.pending_migrations`: expected `[0010_idea_autostart.sql]` on current main (0009 applied); before Phase C2 it was `[0009_ideas.sql]`.
 - `baseline.doing_tasks` / `baseline.pending_approvals`: record for post-migration comparison.
 - `anomalies`: must be empty after migrations; before migration only migration-related gaps are expected.
 - After `0008`, `dispatches.doing_without_active_dispatch` / `done_with_active_dispatch` / `done_without_dispatch_row` must be 0.
@@ -20,9 +20,9 @@ Review:
 ## 2. Backup + restore rehearsal (before touching remote)
 
 ```sh
-npx wrangler d1 export muse-bus --remote --output="./muse-bus-backup-pre-0009-$(date +%Y%m%d%H%M%S).sql"
+npx wrangler d1 export muse-bus --remote --output="./muse-bus-backup-pre-0010-$(date +%Y%m%d%H%M%S).sql"
 # Rehearse restore into a scratch local persistence (does not touch remote or local dev DB):
-npx wrangler d1 execute muse-bus --local --persist-to ./tmp-restore-d1 --file="./muse-bus-backup-pre-0009-<timestamp>.sql"
+npx wrangler d1 execute muse-bus --local --persist-to ./tmp-restore-d1 --file="./muse-bus-backup-pre-0010-<timestamp>.sql"
 npx wrangler d1 execute muse-bus --local --persist-to ./tmp-restore-d1 --json \
   --command "SELECT COUNT(*) AS messages FROM messages; SELECT COUNT(*) AS tasks FROM messages WHERE type='task';"
 rm -rf ./tmp-restore-d1
@@ -34,6 +34,8 @@ rm -rf ./tmp-restore-d1
 npx wrangler d1 execute muse-bus --remote --file=./migrations/0008_runtime_p0.sql
 # Phase C1 on a DB that already has 0008:
 npx wrangler d1 execute muse-bus --remote --file=./migrations/0009_ideas.sql
+# Phase C2 on a DB that already has 0009:
+npx wrangler d1 execute muse-bus --remote --file=./migrations/0010_idea_autostart.sql
 node scripts/preflight.mjs --remote   # expect pending_migrations=[] and anomalies=[]
 ```
 

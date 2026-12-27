@@ -791,6 +791,28 @@ async function main() {
   const appIdeasText = await appIdeasRes.res.text();
   check('idea: dashboard UI served', appIdeasRes.status === 200 && appIdeasText.includes('id="ideasPane"') && appIdeasText.includes('id="ideasBtn"') && appIdeasText.includes('ideaCard'));
 
+
+  // --- Phase C2: automatic start server validation ---
+  const autoAgentName = 'smoke-auto-' + randomUUID().slice(0, 6);
+  const autoAgent = await call('POST', '/api/agents', { token: ownerToken, body: { name: autoAgentName } });
+  const autoTok = autoAgent.json && autoAgent.json.token;
+  const autoReset = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+  await call('POST', '/api/heartbeat', { token: autoTok, body: { interval_ms: 15000, usage: { weekly_used_pct: 90, reset_at: autoReset } } });
+  const autoIdeaBad = await call('POST', '/api/ideas', { token: ownerToken, body: { title: 'auto bad', state: 'ready', auto_ok: false, risk: 'low', expected_usage_pct: 1 } });
+  const autoBadRes = await call('POST', `/api/ideas/${autoIdeaBad.json.idea.id}/auto-claim`, { token: autoTok, body: {} });
+  check('idea auto: card without auto_ok rejected (409)', autoBadRes.status === 409 && autoBadRes.json.error === 'auto_ok_required', autoBadRes.json);
+  const autoIdeaOk = await call('POST', '/api/ideas', { token: ownerToken, body: { title: 'auto good ' + randomUUID().slice(0, 5), state: 'ready', auto_ok: true, risk: 'low', external_irreversible: false, expected_usage_pct: 1 } });
+  const autoOkId = autoIdeaOk.json.idea.id;
+  const autoClaim = await call('POST', `/api/ideas/${autoOkId}/auto-claim`, { token: autoTok, body: {} });
+  check('idea auto: valid trigger auto-claims with reset expiry', autoClaim.status === 200 && autoClaim.json.idea.state === 'claimed' && autoClaim.json.idea.claim_expires_at === autoReset && autoClaim.json.idea.claimed_via === 'auto', autoClaim.json);
+  const autoComplete = await call('POST', `/api/ideas/${autoOkId}/complete`, { token: autoTok, body: { state: 'done', progress_link: 'smoke://auto', actual_usage_pct: 1 } });
+  check('idea auto: completion records progress and report', autoComplete.status === 200 && autoComplete.json.idea.state === 'done' && typeof autoComplete.json.report_message_id === 'string', autoComplete.json);
+  const autoOwner = await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: true } });
+  const autoIdeaPaused = await call('POST', '/api/ideas', { token: ownerToken, body: { title: 'auto paused', state: 'ready', auto_ok: true, risk: 'low', expected_usage_pct: 1 } });
+  const autoPausedRes = await call('POST', `/api/ideas/${autoIdeaPaused.json.idea.id}/auto-claim`, { token: autoTok, body: {} });
+  await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: false } });
+  check('idea auto: global pause blocks auto-claim (423)', autoOwner.status === 200 && autoPausedRes.status === 423 && autoPausedRes.json.error === 'agents_paused', autoPausedRes.json);
+
   // --- final sanity: unpause ---
   await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: false } });
 

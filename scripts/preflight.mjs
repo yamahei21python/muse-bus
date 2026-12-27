@@ -34,6 +34,8 @@ const hasClaims = tables.has('message_claims');
 const pendingMigrations = [];
 if (!msgCols.has('ask_status') || !hasDispatch || !msgCols.has('reply_policy') || !hasClaims) pendingMigrations.push('0008_runtime_p0.sql');
 if (!tables.has('ideas')) pendingMigrations.push('0009_ideas.sql');
+const ideaCols = tables.has('ideas') ? new Set(runSql('PRAGMA table_info(ideas)').map((r) => r.name)) : new Set();
+if (tables.has('ideas') && !ideaCols.has('claimed_via')) pendingMigrations.push('0010_idea_autostart.sql');
 
 const totals = one(`SELECT COUNT(*) AS messages,
   SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS deleted_messages,
