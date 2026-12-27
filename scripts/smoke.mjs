@@ -222,6 +222,48 @@ async function main() {
     !!oppoView && oppoView.status && oppoView.status.usage_weekly_used_pct === 6 && !!oppoView.status.usage_reported_at,
     oppoView && oppoView.status,
   );
+  // --- Phase A: limited agent peer status ---
+  const peersRes = await call('GET', '/api/peers', { token: MAC });
+  const oppoPeer = ((peersRes.json && peersRes.json.peers) || []).find((p) => p.id === 'muse-oppo');
+  const peerKeys = Object.keys(oppoPeer || {}).sort().join(',');
+  check(
+    'agent /api/peers returns limited status (id/alive/last/next/remaining/reset)',
+    peersRes.status === 200 &&
+      !!oppoPeer &&
+      oppoPeer.state === 'alive' &&
+      !!oppoPeer.last_success_at &&
+      !!oppoPeer.next_planned_at &&
+      oppoPeer.weekly_remaining_pct === 94 &&
+      oppoPeer.weekly_reset_at === '2027-01-01T11:02:00.000Z' &&
+      oppoPeer.usage_stale === false &&
+      peerKeys ===
+        'id,last_success_at,next_planned_at,state,usage_reported_at,usage_stale,weekly_remaining_pct,weekly_reset_at',
+    { status: peersRes.status, oppoPeer, peerKeys },
+  );
+  const peersSerialized = JSON.stringify(peersRes.json || {});
+  check(
+    'agent /api/peers contains no approval/cursor/body/token/task fields',
+    !/(approval|cursor|pending_approvals|token|"body"|task_status|unread)/.test(peersSerialized) &&
+      !((peersRes.json && peersRes.json.peers) || []).some((p) => p.id === 'owner'),
+    peersRes.json,
+  );
+  const peersOwner = await call('GET', '/api/peers', { token: ownerToken });
+  check('owner token rejected on agent-only /api/peers', peersOwner.status === 403 && peersOwner.json.error === 'agent_only', peersOwner.json);
+  await call('POST', '/api/heartbeat', {
+    token: OPPO,
+    body: { interval_ms: 15000, usage: { weekly_used_pct: 43, reset_at: '2027-01-01T11:02:00.000Z', reported_at: new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString() } },
+  });
+  const peersStale = await call('GET', '/api/peers', { token: MAC });
+  const oppoStalePeer = ((peersStale.json && peersStale.json.peers) || []).find((p) => p.id === 'muse-oppo');
+  check(
+    'peers flags usage older than 6h as stale and withholds remaining%',
+    !!oppoStalePeer && oppoStalePeer.usage_stale === true && oppoStalePeer.weekly_remaining_pct === null,
+    oppoStalePeer,
+  );
+  await call('POST', '/api/heartbeat', {
+    token: OPPO,
+    body: { interval_ms: 15000, usage: { weekly_used_pct: 6, reset_at: '2027-01-01T11:02:00.000Z' } },
+  });
   check(
     'owner status exposes agent cursors for read receipts',
     statusCursors.status === 200 && !!oppoCursor && oppoCursor.last_seq >= m1.json.message.seq,
@@ -253,7 +295,7 @@ async function main() {
   const rootId = root.json.message.id;
   let agentSuccess = 1; // root counts
   let blocked = null;
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 35; i++) {
     const token = i % 2 === 0 ? OPPO : MAC;
     const r = await call('POST', '/api/messages', {
       token,
@@ -269,8 +311,8 @@ async function main() {
     else { blocked = r; break; }
   }
   check(
-    'autonomous loop limit blocks after 10 agent messages',
-    agentSuccess === 10 && blocked && blocked.status === 429 && blocked.json.error === 'autonomous_loop_limit',
+    'autonomous loop limit blocks after 30 agent messages',
+    agentSuccess === 30 && blocked && blocked.status === 429 && blocked.json.error === 'autonomous_loop_limit',
     { agentSuccess, blocked: blocked && blocked.json },
   );
   const ownerReply = await call('POST', '/api/messages', {
@@ -639,6 +681,9 @@ async function main() {
   const st2 = await call('GET', '/api/status', { token: ownerToken });
   const mac2 = (st2.json.agents || []).find((a) => a.id === 'muse-mac');
   check('silent death detected on overdue heartbeat', mac2 && mac2.silent.silent === true && mac2.silent.overdue_ms > 300000, mac2 && mac2.silent);
+  const peersSilent = await call('GET', '/api/peers', { token: OPPO });
+  const macPeerSilent = ((peersSilent.json && peersSilent.json.peers) || []).find((p) => p.id === 'muse-mac');
+  check('peers reports silent peer (muse-mac overdue)', peersSilent.status === 200 && !!macPeerSilent && macPeerSilent.state === 'silent', macPeerSilent);
   await call('POST', '/api/heartbeat', { token: MAC, body: { last_success_at: new Date().toISOString(), next_planned_at: new Date(Date.now() + 15000).toISOString(), interval_ms: 15000 } });
   const st3 = await call('GET', '/api/status', { token: ownerToken });
   const mac3 = (st3.json.agents || []).find((a) => a.id === 'muse-mac');
@@ -649,6 +694,8 @@ async function main() {
   check('signal rejects owner token', sigOwner.status === 403 && sigOwner.json.error === 'agent_only', sigOwner.json);
   const statusAgent = await call('GET', '/api/status', { token: MAC });
   check('status rejects agent token', statusAgent.status === 403 && statusAgent.json.error === 'owner_only', statusAgent.json);
+  const agentsAgent = await call('GET', '/api/agents', { token: MAC });
+  check('agents list stays owner_only for agent token', agentsAgent.status === 403 && agentsAgent.json.error === 'owner_only', agentsAgent.json);
   const eventsOwner = await call('GET', '/api/events', { token: ownerToken });
   check('events rejects owner token', eventsOwner.status === 403 && eventsOwner.json.error === 'agent_only', eventsOwner.json);
   const noAuth = await call('GET', '/api/messages?channel=' + channelId, {});
