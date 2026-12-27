@@ -953,6 +953,13 @@ async function main() {
       appEText.includes('id="voiceInterim"') && appEText.includes('id="voiceLang"') &&
       appEText.includes('webkitSpeechRecognition') && appEText.includes('音声入力: 非対応ブラウザ') &&
       appEText.includes('音声入力: マイク権限が拒否されています'), null);
+  check('UI: pill composer markers (+ left / growing textarea / mic / send arrow / meta outside)',
+    appE.status === 200 && appEText.includes('id="composerPill" class="composerPill"') &&
+      appEText.includes('id="attachBtn" class="pillIcon"') && appEText.includes('id="voiceBtn" class="pillIcon"') &&
+      appEText.includes('id="sendBtn" class="pillIcon sendIcon"') && appEText.includes('aria-label="送信" hidden><svg') &&
+      appEText.includes('id="composerMeta" class="composerMeta"') && appEText.includes('.composerPill {') &&
+      appEText.includes('#voiceBtn.listening') && appEText.includes('@keyframes voicePulse') &&
+      appEText.includes('.pillIcon { width: 44px; height: 44px;'), null);
   const pushPk = await call('GET', '/api/push/public-key', { token: ownerToken });
   const pushPkAgent = await call('GET', '/api/push/public-key', { token: MAC });
   check('notify: public-key owner-only + configured flag', pushPk.status === 200 && typeof pushPk.json.configured === 'boolean' && pushPkAgent.status === 403, { pk: pushPk.json, agent: pushPkAgent.status });
