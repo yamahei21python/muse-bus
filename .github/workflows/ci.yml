@@ -1,0 +1,104 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CI: "true"
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests (Gemini mocked, no real secrets)
+        run: npm test
+
+      - name: Fresh schema apply + preflight (strict)
+        run: |
+          set -euo pipefail
+          rm -rf .wrangler/state/v3/d1
+          npx wrangler d1 execute muse-bus --local --file=./schema.sql
+          node scripts/preflight.mjs --local --strict
+
+      - name: Migration additive check (new migrations on origin/main schema)
+        run: |
+          set -euo pipefail
+          if ! git fetch --no-tags origin main:refs/remotes/origin/main; then
+            echo "origin/main not available; skipping migration additive check"
+            exit 0
+          fi
+          LEGACY_SCHEMA="$RUNNER_TEMP/legacy-schema.sql"
+          git show origin/main:schema.sql > "$LEGACY_SCHEMA"
+          PERSIST="$RUNNER_TEMP/d1-legacy"
+          rm -rf "$PERSIST"
+          npx wrangler d1 execute muse-bus --local --persist-to "$PERSIST" --file="$LEGACY_SCHEMA"
+          NEW_MIGRATIONS="$(git diff --name-only origin/main...HEAD -- 'migrations/*.sql' | sort || true)"
+          if [ -n "$NEW_MIGRATIONS" ]; then
+            for f in $NEW_MIGRATIONS; do
+              echo "applying migration: $f"
+              npx wrangler d1 execute muse-bus --local --persist-to "$PERSIST" --file="$f"
+            done
+          else
+            echo "no new migrations vs origin/main"
+          fi
+
+      - name: Smoke tests (fresh DB, no secrets)
+        run: |
+          set -euo pipefail
+          # Local wrangler dev only. OWNER_TOKEN here is the non-secret local dev token
+          # matching scripts/smoke*.mjs defaults; no production secrets are used.
+          npx wrangler dev --port 18787 --ip 127.0.0.1 --var OWNER_TOKEN:dev-owner-token > "$RUNNER_TEMP/wrangler-dev.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/wrangler.pid"
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:18787/health >/dev/null; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" != "1" ]; then
+            echo "wrangler dev did not become ready"
+            cat "$RUNNER_TEMP/wrangler-dev.log"
+            exit 1
+          fi
+          node scripts/smoke.mjs http://127.0.0.1:18787 dev-owner-token
+          node scripts/smoke-p0.mjs http://127.0.0.1:18787 dev-owner-token
+          node scripts/smoke-runtime.mjs http://127.0.0.1:18787 dev-owner-token
+
+      - name: Preflight after smoke (informational)
+        if: always()
+        run: node scripts/preflight.mjs --local
+
+      - name: Stop wrangler dev
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/wrangler.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/wrangler.pid")" 2>/dev/null || true
+          fi
+          pkill -f "wrangler dev --port 18787" 2>/dev/null || true
