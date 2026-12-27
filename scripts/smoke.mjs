@@ -948,6 +948,11 @@ async function main() {
     appE.status === 200 && appEText.includes('id="needsPane"') && appEText.includes('id="needsList"') &&
       appEText.includes('id="waitingList"') && appEText.includes('id="notifyBtn"') &&
       appEText.includes('通知不可（未設定）') && appEText.includes('channelStateBanner') && appEText.includes('cs-needs-decision'), null);
+  check('UI: voice input mic button / status / interim / Web Speech markers served',
+    appE.status === 200 && appEText.includes('id="voiceBtn"') && appEText.includes('id="voiceStatus"') &&
+      appEText.includes('id="voiceInterim"') && appEText.includes('id="voiceLang"') &&
+      appEText.includes('webkitSpeechRecognition') && appEText.includes('音声入力: 非対応ブラウザ') &&
+      appEText.includes('音声入力: マイク権限が拒否されています'), null);
   const pushPk = await call('GET', '/api/push/public-key', { token: ownerToken });
   const pushPkAgent = await call('GET', '/api/push/public-key', { token: MAC });
   check('notify: public-key owner-only + configured flag', pushPk.status === 200 && typeof pushPk.json.configured === 'boolean' && pushPkAgent.status === 403, { pk: pushPk.json, agent: pushPkAgent.status });

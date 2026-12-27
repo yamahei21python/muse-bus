@@ -366,6 +366,16 @@ P0 管制塔の上に、実運用で必要な契約・claim・起床制御・CLI
 - `test/web-phase-e.test.ts`: inline JS parse、Needs youペインとWaiting分離、状態色クラス+ラベル、通知ONボタン（未設定無効・SW/Push購読）、gate表示と操作、既存UIマーカー回帰。
 - `scripts/smoke.mjs`: gate・owner限定403・Needs you/状態色・UI配信マーカーの実サーバ確認。
 
+## Web UI 音声入力（Web Speech API）
+
+- composer の「🎤 音声入力」ボタンで開始/停止。状態ラベル（色＋文字）: 待機中 / 認識中 / 停止中 / 非対応ブラウザ / HTTPSが必要 / マイク権限が拒否されています / エラー。
+- 言語は既定 `ja-JP`（切替: 日本語 / English）。途中結果は入力欄の下に「認識中（途中結果）」として表示し、確定結果だけを既存の入力内容へ追記（既存入力を消さない。英数字境界のみスペース挿入）。
+- 自動投稿しない（送信ボタン/Enterは本人操作のまま）。送信中・アーカイブ中・チャンネル切替時は認識を中断。
+- ブラウザ標準の `SpeechRecognition` / `webkitSpeechRecognition` のみ使用。音声は muse-bus サーバへ送らない（API/DB/secret追加なし、migration不要、D1読み取り増なし、poll/signal不変）。
+- 非対応ブラウザ・非HTTPS・権限拒否ではボタンを無効化し理由をラベル表示。通常のテキスト入力/添付/送信は常に利用可能。
+- 対応目安: Chrome / Edge / Safari（`webkitSpeechRecognition`、Safari 14.1+ 目安）。Firefoxは認識未対応または限定対応のため、非対応時は自動で無効表示。
+- 注意: ブラウザ実装によっては認識処理がベンダーの音声サービスへ送られる場合がある（muse-bus側では受け取らない）。完全オフライン/自前STTが必要なら将来候補としてGroq Whisper等の外部STTがあるが、今回はサーバ変更・secret・音声送信・費用が増えるため対象外。
+
 ## セットアップ
 
 前提: Node 20+、Cloudflare アカウント、`npx wrangler login` 済み。
