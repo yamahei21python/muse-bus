@@ -91,6 +91,8 @@ export interface MessageRow {
   gate_reason?: string | null;
   gate_decision_id?: string | null;
   gate_updated_at?: string | null;
+  blocked_by?: string | null;
+  blocked?: number | null;
   idempotency_key: string;
   meta: string;
   created_at: string;

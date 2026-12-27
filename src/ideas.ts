@@ -445,7 +445,7 @@ export async function countPendingTasksForAgent(db: D1Database, agentId: string)
     .prepare(
       `SELECT COUNT(*) AS n FROM messages m
        JOIN channels c ON c.id = m.channel_id
-       WHERE m.assignee_id = ? AND m.type = 'task' AND m.deleted_at IS NULL
+       WHERE m.assignee_id = ? AND m.type = 'task' AND m.deleted_at IS NULL AND m.blocked = 0
          AND COALESCE(m.task_status, 'todo') != 'done'
          AND ${IDEA_VISIBLE_SQL} AND c.archived_at IS NULL`,
     )
@@ -460,7 +460,7 @@ export async function countRequiredAcksForAgent(db: D1Database, agentId: string)
       `SELECT COUNT(*) AS n FROM messages m
        JOIN channels c ON c.id = m.channel_id
        LEFT JOIN acks a ON a.message_id = m.id AND a.agent_id = ?
-       WHERE m.assignee_id = ? AND m.deleted_at IS NULL AND m.sender_id != ?
+       WHERE m.assignee_id = ? AND m.deleted_at IS NULL AND m.blocked = 0 AND m.sender_id != ?
          AND m.type IN ('task', 'notify', 'approval_request')
          AND (m.type != 'task' OR COALESCE(m.task_status, 'todo') != 'done')
          AND COALESCE(m.reply_policy, CASE m.type WHEN 'notify' THEN 'required' WHEN 'discuss' THEN 'optional' ELSE 'required' END) = 'required'

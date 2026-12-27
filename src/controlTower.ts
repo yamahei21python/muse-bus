@@ -78,6 +78,9 @@ export interface WaitingItem {
   responsible_agent_id: string | null;
   created_at: string;
   age_ms: number;
+  // Phase P1 task DAG waiting reason (task_dependency only).
+  blocked_by?: string[];
+  waiting_on_tasks?: Array<{ id: string; title: string; status: string }>;
 }
 
 export type NeedsKindCounts = Record<string, number>;

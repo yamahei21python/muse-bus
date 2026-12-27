@@ -68,7 +68,7 @@ const META_ALLOWLIST: Record<MessageType, string[] | null> = {
 
 // 'attachments' is server-written from verified artifact rows (P1); clients
 // pass refs in the top-level `attachments` field, never inside meta.
-const RESERVED_META_KEYS = ['copied', 'promoted_to', 'deleted', 'attachments', 'worker_done', 'dispatch_id', 'dispatch_status', 'ask_status', 'ask_answer', 'ask_answer_key', 'ask_answered_by', 'ask_answered_at', 'resolved', 'reply_policy', 'importance'];
+const RESERVED_META_KEYS = ['copied', 'promoted_to', 'deleted', 'attachments', 'worker_done', 'dispatch_id', 'dispatch_status', 'ask_status', 'ask_answer', 'ask_answer_key', 'ask_answered_by', 'ask_answered_at', 'resolved', 'reply_policy', 'importance', 'blocked_by', 'blocked'];
 
 export const MAX_ATTACHMENTS_PER_MESSAGE = 10;
 
@@ -96,6 +96,7 @@ export interface NormalizedMessageInput {
   thread_id: string | null;
   assignee_id: string | null;
   task_status: TaskStatus | null;
+  blocked_by: string[];
   artifact_ref: ArtifactRef | null;
   // P1: discuss-only multi-attachment refs (already-uploaded artifacts).
   attachments: ArtifactRef[];
@@ -130,6 +131,41 @@ function parseArtifactRef(raw: unknown, errors: string[]): ArtifactRef | null {
     return null;
   }
   return { name, version, filename };
+}
+
+export const MAX_BLOCKED_BY = 50;
+
+function parseBlockedByList(raw: unknown, errors: string[]): string[] {
+  if (!Array.isArray(raw)) {
+    errors.push('invalid_blocked_by');
+    return [];
+  }
+  if (raw.length > MAX_BLOCKED_BY) {
+    errors.push('too_many_blocked_by');
+    return [];
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string' || !MESSAGE_ID_RE.test(item)) {
+      errors.push('invalid_blocked_by');
+      continue;
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export function validateTaskDependenciesInput(raw: unknown): ValidationResult<{ blocked_by: string[] }> {
+  if (!isPlainObject(raw)) return { ok: false, errors: ['body_must_be_object'] };
+  const errors: string[] = [];
+  if (!hasOwn(raw, 'blocked_by')) errors.push('blocked_by_required');
+  const blocked_by = hasOwn(raw, 'blocked_by') ? parseBlockedByList(raw.blocked_by, errors) : [];
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: { blocked_by } };
 }
 
 export function validateMessageInput(raw: unknown): ValidationResult<NormalizedMessageInput> {
@@ -233,6 +269,17 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
     errors.push('task_status_only_for_task');
   }
 
+  // Phase P1 task DAG: top-level blocked_by = prerequisite task message IDs.
+  let blocked_by: string[] = [];
+  if (raw.blocked_by !== undefined && raw.blocked_by !== null) {
+    if (type !== 'task') {
+      errors.push('blocked_by_only_for_task');
+    } else {
+      const parsed = parseBlockedByList(raw.blocked_by, errors);
+      blocked_by = parsed;
+    }
+  }
+
   let artifact_ref: ArtifactRef | null = null;
   if (type === 'artifact') {
     if (raw.artifact !== undefined && raw.artifact !== null) {
@@ -281,6 +328,12 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
   if (type === 'approval_request' && typeof meta.deadline === 'string' && Number.isFinite(Date.parse(meta.deadline))) {
     meta.deadline = new Date(Date.parse(meta.deadline)).toISOString();
   }
+  // Compatibility: task dependency may be supplied as meta.blocked_by; it is
+  // normalized to the canonical top-level field and never stored in meta.
+  if (type === 'task' && meta.blocked_by !== undefined && meta.blocked_by !== null) {
+    if (blocked_by.length === 0) blocked_by = parseBlockedByList(meta.blocked_by, errors);
+    delete meta.blocked_by;
+  }
   const allow = META_ALLOWLIST[type];
   for (const key of Object.keys(meta)) {
     if (RESERVED_META_KEYS.includes(key)) errors.push(`meta_key_reserved:${key}`);
@@ -317,6 +370,7 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
       thread_id,
       assignee_id,
       task_status,
+      blocked_by,
       artifact_ref,
       attachments,
       pointer,

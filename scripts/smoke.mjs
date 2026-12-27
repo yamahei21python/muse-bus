@@ -958,7 +958,7 @@ async function main() {
       appEText.includes('id="waitingList"') && appEText.includes('id="needsOnlyBtn"') && appEText.includes('needs-mark') &&
       appEText.includes('id="notifyBtn"') &&
       appEText.includes('setInterval(statusVersionPoll') && appEText.includes('/api/status/version') &&
-      appEText.includes('visibilitychange') &&
+      appEText.includes('visibilitychange') && appEText.includes('DEPENDENCY WAIT') && appEText.includes('task_dependency') &&
       appEText.includes('通知不可（未設定）') && appEText.includes('channelStateBanner') && appEText.includes('cs-needs-decision'), null);
   check('UI: voice input mic button / transient status / ja-JP fixed / no meta row served',
     appE.status === 200 && appEText.includes('id="voiceBtn"') && appEText.includes('id="voiceStatus" class="voiceStatus" hidden') &&
@@ -976,6 +976,51 @@ async function main() {
   const pushPk = await call('GET', '/api/push/public-key', { token: ownerToken });
   const pushPkAgent = await call('GET', '/api/push/public-key', { token: MAC });
   check('notify: public-key owner-only + configured flag', pushPk.status === 200 && typeof pushPk.json.configured === 'boolean' && pushPkAgent.status === 403, { pk: pushPk.json, agent: pushPkAgent.status });
+
+  // --- Phase P1: task dependency DAG (blocked_by) ---
+  const dagBlocker = await call('POST', '/api/messages', {
+    token: ownerToken,
+    body: { channel_id: 'general', type: 'task', body: 'smoke dag blocker', assignee_id: 'muse-mac', task_status: 'todo', idempotency_key: 'smoke-dag-b-' + randomUUID() },
+  });
+  const dagBlockerId = dagBlocker.json && dagBlocker.json.message && dagBlocker.json.message.id;
+  const dagBlockerDsp = dagBlocker.json && dagBlocker.json.message && dagBlocker.json.message.dispatch_id;
+  const dagSuccessor = await call('POST', '/api/messages', {
+    token: ownerToken,
+    body: { channel_id: 'general', type: 'task', body: 'smoke dag successor', assignee_id: 'muse-oppo', task_status: 'todo', blocked_by: [dagBlockerId], idempotency_key: 'smoke-dag-s-' + randomUUID() },
+  });
+  const dagSuccessorId = dagSuccessor.json && dagSuccessor.json.message && dagSuccessor.json.message.id;
+  check('task dag: blocked successor is Waiting without dispatch',
+    dagSuccessor.status === 201 && dagSuccessor.json.message.blocked === true &&
+      dagSuccessor.json.message.dispatch_id === null &&
+      Array.isArray(dagSuccessor.json.message.blocked_by) && dagSuccessor.json.message.blocked_by[0] === dagBlockerId,
+    dagSuccessor.json);
+  const dagNeeds = await call('GET', '/api/needs-you', { token: ownerToken });
+  const dagWait = ((dagNeeds.json && dagNeeds.json.waiting) || []).find((w) => w.message_id === dagSuccessorId);
+  check('task dag: dependency appears in Waiting (not Needs you)',
+    !!dagWait && dagWait.wait_type === 'task_dependency' &&
+      Array.isArray(dagWait.blocked_by) && dagWait.blocked_by.includes(dagBlockerId) &&
+      !((dagNeeds.json.needs || []).some((n) => n.message_id === dagSuccessorId)),
+    dagWait);
+  const dagCycle = await call('PATCH', `/api/messages/${dagBlockerId}`, { token: ownerToken, body: { blocked_by: [dagSuccessorId] } });
+  check('task dag: cycle rejected (400 dependency_cycle)', dagCycle.status === 400 && dagCycle.json.error === 'dependency_cycle', dagCycle.json);
+  const dagAckBlocked = await call('POST', `/api/messages/${dagSuccessorId}/ack`, { token: OPPO, body: { state: 'working' } });
+  check('task dag: blocked working ack rejected (409 blocked_by_dependency)', dagAckBlocked.status === 409 && dagAckBlocked.json.error === 'blocked_by_dependency', dagAckBlocked.json);
+  const dagDone = await call('POST', `/api/messages/${dagBlockerId}/task`, {
+    token: MAC,
+    body: { status: 'done', dispatch_id: dagBlockerDsp, worker_done: { outcome: 'succeeded', summary: 'smoke dag done', files_modified: ['x'], test_results: 'ok', remaining: '' } },
+  });
+  const dagAfter = await call('GET', `/api/messages/${dagSuccessorId}`, { token: ownerToken });
+  check('task dag: successor unblocks automatically when blocker done',
+    dagDone.status === 200 && Array.isArray(dagDone.json.unblocked) && dagDone.json.unblocked.includes(dagSuccessorId) &&
+      dagAfter.json.message.blocked === false && typeof dagAfter.json.message.dispatch_id === 'string',
+    { done: dagDone.json, after: dagAfter.json && dagAfter.json.message });
+  const dagSuccessorDsp = dagAfter.json && dagAfter.json.message && dagAfter.json.message.dispatch_id;
+  if (dagSuccessorDsp) {
+    await call('POST', `/api/messages/${dagSuccessorId}/task`, {
+      token: OPPO,
+      body: { status: 'done', dispatch_id: dagSuccessorDsp, worker_done: { outcome: 'succeeded', summary: 'smoke dag successor done', files_modified: ['x'], test_results: 'ok', remaining: '' } },
+    });
+  }
 
   // --- final sanity: unpause ---
   await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: false } });

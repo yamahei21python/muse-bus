@@ -73,6 +73,9 @@ CREATE TABLE IF NOT EXISTS messages (
   gate_reason TEXT NOT NULL DEFAULT '',
   gate_decision_id TEXT,
   gate_updated_at TEXT,
+  -- Phase P1 task DAG: JSON array of blocker task IDs + denormalized blocked flag.
+  blocked_by TEXT NOT NULL DEFAULT '[]',
+  blocked INTEGER NOT NULL DEFAULT 0 CHECK (blocked IN (0, 1)),
   idempotency_key TEXT NOT NULL,
   meta TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
@@ -96,6 +99,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_open_tasks ON messages (type, seq)
   WHERE type = 'task' AND deleted_at IS NULL AND COALESCE(task_status, 'todo') != 'done';
 CREATE INDEX IF NOT EXISTS idx_messages_task_doing_channel ON messages (type, channel_id)
   WHERE type = 'task' AND deleted_at IS NULL AND task_status = 'doing';
+CREATE INDEX IF NOT EXISTS idx_messages_blocked ON messages (seq)
+  WHERE type = 'task' AND blocked = 1 AND deleted_at IS NULL AND superseded_by IS NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_waiting ON messages (type, seq)
   WHERE deleted_at IS NULL AND superseded_by IS NULL AND type IN ('task', 'notify', 'discuss')
     AND json_valid(meta) AND (json_extract(meta, '$.waiting') IS NOT NULL OR json_extract(meta, '$.kind') = 'waiting');
