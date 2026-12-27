@@ -33,6 +33,7 @@ const hasClaims = tables.has('message_claims');
 
 const pendingMigrations = [];
 if (!msgCols.has('ask_status') || !hasDispatch || !msgCols.has('reply_policy') || !hasClaims) pendingMigrations.push('0008_runtime_p0.sql');
+if (!tables.has('ideas')) pendingMigrations.push('0009_ideas.sql');
 
 const totals = one(`SELECT COUNT(*) AS messages,
   SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS deleted_messages,
@@ -42,6 +43,7 @@ const totals = one(`SELECT COUNT(*) AS messages,
   FROM messages`);
 const agents = one(`SELECT COUNT(*) AS total, SUM(CASE WHEN revoked_at IS NOT NULL THEN 1 ELSE 0 END) AS revoked FROM agents`);
 const channels = one(`SELECT COUNT(*) AS total FROM channels`);
+const ideasCount = tables.has('ideas') ? num(one('SELECT COUNT(*) AS n FROM ideas').n) : null;
 const pendingApprMismatch = one(`SELECT COUNT(*) AS n FROM messages
   WHERE type = 'approval_request' AND approval_status = 'pending'
     AND (approval_decided_at IS NOT NULL OR approval_decided_by IS NOT NULL)`);
@@ -53,6 +55,7 @@ const result = {
     tables_present: ['task_dispatches', 'message_claims', 'channel_members', 'wake_log', 'push_subscriptions', 'message_resolutions', 'agent_resolutions'].filter((t) => tables.has(t)),
     pending_migrations: pendingMigrations,
   },
+  ideas_pending_migration: !tables.has('ideas'),
   baseline: {
     messages: num(totals.messages),
     deleted_messages: num(totals.deleted_messages),
@@ -62,6 +65,7 @@ const result = {
     agents: num(agents.total),
     revoked_agents: num(agents.revoked),
     channels: num(channels.total),
+    ideas: ideasCount,
   },
   anomalies: [],
 };

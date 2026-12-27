@@ -17,7 +17,10 @@
     "db:init": "wrangler d1 execute muse-bus --remote --file=./schema.sql",
     "db:init:local": "wrangler d1 execute muse-bus --local --file=./schema.sql",
     "db:migrate": "wrangler d1 execute muse-bus --remote --file=./migrations/0008_runtime_p0.sql",
-    "db:migrate:local": "wrangler d1 execute muse-bus --local --file=./migrations/0008_runtime_p0.sql"
+    "db:migrate:local": "wrangler d1 execute muse-bus --local --file=./migrations/0008_runtime_p0.sql",
+    "db:migrate:ideas": "wrangler d1 execute muse-bus --remote --file=./migrations/0009_ideas.sql",
+    "db:migrate:ideas:local": "wrangler d1 execute muse-bus --local --file=./migrations/0009_ideas.sql",
+    "seed:ideas": "node scripts/seed-ideas.mjs"
   },
   "engines": {
     "node": ">=18"

@@ -16,7 +16,9 @@ node scripts/preflight.mjs --remote
 
 # 2. apply in order (local first, then remote)
 npx wrangler d1 execute muse-bus --local  --file=./migrations/0008_runtime_p0.sql
-npm run db:migrate    # runs 0008 against --remote
+# Existing DB that already applied 0001..0008 (production): apply 0009 only
+npx wrangler d1 execute muse-bus --local --file=./migrations/0009_ideas.sql
+npm run db:migrate:ideas   # remote 0009
 
 # 3. verify schema + counts
 node scripts/preflight.mjs --remote
@@ -30,6 +32,7 @@ node scripts/smoke-runtime.mjs "$BASE" "$OWNER_TOKEN"
 | order | file | changes |
 |---|---|---|
 | 0008 | `0008_runtime_p0.sql` | `ask_*` / `reply_policy` / `superseded_by` / `pinned_*` on messages, `acks.dispatch_id`, `agent_events.importance`, `task_dispatches`, `message_resolutions`, `message_claims`, `wake_log`, `push_subscriptions`, `owner_notification_state`, `agent_resolutions`, existing task dispatch backfill. Additive only (does not recreate membership) |
+| 0009 | `0009_ideas.sql` | `ideas` table for Phase C1 idea board (additive only; no existing table changed) |
 
 ## Rollback
 

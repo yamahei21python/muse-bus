@@ -122,6 +122,31 @@ export function renderAppHtml(): string {
   #dropOverlay { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center; background: rgba(20,30,48,.82); color: var(--fg); font-size: 20px; border: 3px dashed var(--accent); pointer-events: none; }
   #dropOverlay.on { display: flex; }
   .mimg { display: block; max-width: min(480px, 100%); max-height: 360px; margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; }
+  #ideasBtn.on { background: #29405e; border-color: var(--accent); }
+  .ideasPane { flex: 1; overflow-y: auto; padding: 12px; }
+  .ideasTop { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+  .ideasTop h2 { margin: 0; font-size: 16px; }
+  .ideaCreateFold { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; }
+  .ideaCreateFold summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+  .ideaFormGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; margin: 8px 0; }
+  .ideaFormGrid input, .ideaFormGrid select, .ideaFormGrid textarea { width: 100%; }
+  .ideaGroup { margin-bottom: 14px; }
+  .ideaGroup h3 { font-size: 12px; color: var(--muted); margin: 0 0 6px; text-transform: uppercase; letter-spacing: .05em; }
+  .ideaCard { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 8px; }
+  .ideaCard.st-idea { border-left-color: #8b94a7; }
+  .ideaCard.st-ready { border-left-color: var(--accent); }
+  .ideaCard.st-claimed { border-left-color: var(--ok); }
+  .ideaCard.st-done { border-left-color: #2f7d58; opacity: .85; }
+  .ideaCard.st-dropped { border-left-color: var(--bad); opacity: .7; }
+  .ideaCard .iTitle { font-weight: 700; font-size: 15px; }
+  .ideaCard .iRow { margin-top: 4px; font-size: 12px; }
+  .ideaCard .iText { white-space: pre-wrap; word-break: break-word; margin-top: 4px; font-size: 13px; }
+  .ideaCard .iActions { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
+  .ideaCard .iActions select { width: auto; }
+  .ideaFlag { font-size: 11px; padding: 1px 6px; border-radius: 8px; border: 1px solid var(--line); }
+  .ideaFlag.warn { border-color: var(--warn); color: var(--warn); }
+  .ideaFlag.ok { border-color: var(--ok); color: var(--ok); }
+  .ideaFlag.bad { border-color: var(--bad); color: var(--bad); }
   @media (max-width: 760px) { .sidebar { width: 150px; min-width: 130px; } .feedHead input { width: 120px; } }
 </style>
 </head>
@@ -140,6 +165,7 @@ export function renderAppHtml(): string {
   <header>
     <div class="brand"><button id="sidebarToggle" title="チャンネル欄の表示/非表示" aria-label="チャンネル欄の表示/非表示">☰<span id="sidebarPendingBadge" hidden></span></button> muse-bus <span id="pauseBadge" class="badge"></span></div>
     <div class="controls">
+      <button id="ideasBtn">アイデア</button>
       <button id="pauseBtn">停止</button>
       <button id="logoutBtn">logout</button>
     </div>
@@ -174,6 +200,28 @@ export function renderAppHtml(): string {
       <div id="pendingList"></div>
     </aside>
     <main class="feedPane">
+      <section id="ideasPane" class="ideasPane" hidden>
+        <div class="ideasTop"><h2>アイデアボード</h2><span id="ideasCounts" class="muted"></span><button id="ideaRefreshBtn">更新</button></div>
+        <details id="ideaCreateFold" class="ideaCreateFold">
+          <summary>アイデア登録（ownerは自動着手OK・priorityを設定可）</summary>
+          <form id="ideaCreate">
+            <div class="ideaFormGrid">
+              <input id="ideaTitle" placeholder="タイトル (必須)" required>
+              <select id="ideaPriority" title="priority (owner only)"><option value="1">priority 1</option><option value="0">priority 0</option><option value="2">priority 2 (高)</option></select>
+              <input id="ideaExpected" type="number" min="0" max="100" step="0.1" value="0" placeholder="予想消費 週間枠%">
+              <select id="ideaRisk"><option value="low">risk: low</option><option value="medium">risk: medium</option><option value="high">risk: high</option></select>
+              <select id="ideaState"><option value="idea">state: idea</option><option value="ready">state: ready</option></select>
+              <label class="muted"><input id="ideaExternal" type="checkbox" style="width:auto"> 対外・不可逆</label>
+              <label class="muted"><input id="ideaAuto" type="checkbox" style="width:auto"> 自動着手OK</label>
+            </div>
+            <textarea id="ideaBackground" rows="2" placeholder="背景・狙い"></textarea>
+            <textarea id="ideaMinimal" rows="2" placeholder="最小成果物" style="margin-top:4px"></textarea>
+            <button type="submit" style="margin-top:6px">登録</button>
+            <div id="ideaCreateErr" class="err"></div>
+          </form>
+        </details>
+        <div id="ideasList"></div>
+      </section>
       <div id="feedHead" class="feedHead">
         <strong id="chTitle"></strong>
         <span id="archivedBadge" class="badge" hidden>アーカイブ中（閲覧のみ）</span>
@@ -219,7 +267,7 @@ export function renderAppHtml(): string {
 </div>
 <script>
 (function(){
-  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false, loadGen: 0 };
+  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false, loadGen: 0, ideasView: false, ideas: [] };
   function $(id){ return document.getElementById(id); }
   function esc(s){
     return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function(c){
@@ -492,6 +540,7 @@ export function renderAppHtml(): string {
   $('archivedChannels').addEventListener('click', onChannelListClick);
 
   async function selectChannel(id){
+    exitIdeasView();
     if (state.current && state.current !== id) saveDraft();
     state.loadGen++;
     state.current = id;
@@ -827,6 +876,129 @@ export function renderAppHtml(): string {
   $('searchResults').addEventListener('click', handleActionClick);
   $('threadCtx').addEventListener('click', handleActionClick);
   $('threadCtxHead').addEventListener('click', handleActionClick);
+
+  function exitIdeasView(){
+    state.ideasView = false;
+    $('ideasPane').hidden = true;
+    $('feedHead').hidden = false;
+    $('feed').hidden = false;
+    $('composer').hidden = false;
+    $('ideasBtn').classList.remove('on');
+  }
+  async function enterIdeasView(){
+    state.ideasView = true;
+    $('ideasPane').hidden = false;
+    $('feedHead').hidden = true;
+    $('feed').hidden = true;
+    $('composer').hidden = true;
+    $('searchResults').hidden = true;
+    $('ideasBtn').classList.add('on');
+    await loadIdeas();
+  }
+  $('ideasBtn').onclick = function(){ enterIdeasView(); };
+  $('ideaRefreshBtn').onclick = function(){ loadIdeas(); };
+  async function loadIdeas(){
+    try {
+      var data = await api('/api/ideas?limit=200');
+      state.ideas = data.ideas || [];
+      renderIdeas(data.counts || {});
+    } catch (e) { $('ideasList').innerHTML = '<div class="err">' + esc(e.message) + '</div>'; }
+  }
+  function renderIdeas(counts){
+    var order = ['ready', 'claimed', 'idea', 'done', 'dropped'];
+    var labels = { ready: 'ready（着手可）', claimed: 'claimed（作業中）', idea: 'idea（未整理）', done: 'done', dropped: 'dropped' };
+    $('ideasCounts').textContent = order.map(function(st){ return st + ':' + (counts[st] || 0); }).join(' / ');
+    var html = '';
+    order.forEach(function(st){
+      var group = state.ideas.filter(function(i){ return i.state === st; });
+      if (!group.length) return;
+      html += '<div class="ideaGroup"><h3>' + esc(labels[st]) + ' (' + group.length + ')</h3>';
+      group.forEach(function(i){
+        html += '<div class="ideaCard st-' + esc(i.state) + '" data-idea-id="' + esc(i.id) + '">';
+        html += '<div class="iTitle">' + esc(i.title) + ' <span class="badge">P' + esc(String(i.priority)) + '</span> <span class="badge">' + esc(i.risk) + '</span>';
+        if (i.state === 'claimed' && i.claim_expires_at) html += ' <span class="badge">期限 ' + esc(fmtDateTime(i.claim_expires_at)) + '</span>';
+        if (i.auto_ok) html += ' <span class="ideaFlag ok">自動着手OK</span>';
+        if (i.external_irreversible) html += ' <span class="ideaFlag warn">対外・不可逆</span>';
+        html += '</div>';
+        html += '<div class="iRow muted">id: ' + esc(i.id) + ' · 作成: ' + esc(displayName(i.created_by)) + ' · 担当: ' + esc(i.assignee_id ? displayName(i.assignee_id) : 'なし') + ' · 予想消費: ' + esc(String(i.expected_usage_pct)) + '%' + (i.actual_usage_pct != null ? ' · 実消費: ' + esc(String(i.actual_usage_pct)) + '%' : '') + '</div>';
+        if (i.background) html += '<div class="iText"><b>背景・狙い:</b> ' + esc(i.background) + '</div>';
+        if (i.minimal_deliverable) html += '<div class="iText"><b>最小成果物:</b> ' + esc(i.minimal_deliverable) + '</div>';
+        if (i.progress_link) html += '<div class="iText"><b>進捗・成果:</b> ' + esc(i.progress_link) + '</div>';
+        if (i.failure_reason) html += '<div class="iText"><b>失敗理由:</b> ' + esc(i.failure_reason) + '</div>';
+        if (i.cooldown_until) html += '<div class="iText"><b>cooldown:</b> ' + esc(fmtDateTime(i.cooldown_until)) + '</div>';
+        html += '<div class="iActions">';
+        if (i.state === 'ready') html += '<button data-idea-action="claim" data-id="' + esc(i.id) + '">claim</button>';
+        if (i.state === 'claimed') html += '<button data-idea-action="complete" data-state="done" data-id="' + esc(i.id) + '">完了</button> <button data-idea-action="complete" data-state="dropped" data-id="' + esc(i.id) + '" class="danger">破棄</button>';
+        if (i.state === 'idea') html += '<button data-idea-action="ready" data-id="' + esc(i.id) + '">readyにする</button>';
+        if (i.state !== 'done' && i.state !== 'dropped') {
+          html += ' <select data-idea-priority data-id="' + esc(i.id) + '"><option value="0"' + (i.priority === 0 ? ' selected' : '') + '>P0</option><option value="1"' + (i.priority === 1 ? ' selected' : '') + '>P1</option><option value="2"' + (i.priority === 2 ? ' selected' : '') + '>P2</option></select>';
+          html += ' <button data-idea-action="auto" data-id="' + esc(i.id) + '" data-next="' + (i.auto_ok ? '0' : '1') + '">' + (i.auto_ok ? '自動OK解除' : '自動着手OKにする') + '</button>';
+        }
+        html += '</div></div>';
+      });
+      html += '</div>';
+    });
+    $('ideasList').innerHTML = html || '<div class="muted">アイデアなし</div>';
+  }
+  $('ideasList').addEventListener('click', async function(ev){
+    var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-idea-action]') : null;
+    if (!btn) return;
+    var action = btn.getAttribute('data-idea-action');
+    var id = btn.getAttribute('data-id');
+    try {
+      if (action === 'claim') {
+        await api('/api/ideas/' + encodeURIComponent(id) + '/claim', { method: 'POST', body: {} });
+      } else if (action === 'ready') {
+        await api('/api/ideas/' + encodeURIComponent(id), { method: 'PATCH', body: { state: 'ready' } });
+      } else if (action === 'complete') {
+        var st = btn.getAttribute('data-state');
+        var body = { state: st };
+        var link = window.prompt('進捗・成果リンク / 結果 (任意)', '');
+        if (link === null) return;
+        if (link.trim()) body.progress_link = link.trim();
+        var usage = window.prompt('実消費 週間枠% (任意)', '');
+        if (usage === null) return;
+        if (usage.trim() !== '' && isFinite(Number(usage))) body.actual_usage_pct = Number(usage);
+        if (st === 'dropped') {
+          var reason = window.prompt('失敗理由 (1行)', '');
+          if (reason !== null) body.failure_reason = reason.trim();
+        }
+        await api('/api/ideas/' + encodeURIComponent(id) + '/complete', { method: 'POST', body: body });
+      } else if (action === 'auto') {
+        await api('/api/ideas/' + encodeURIComponent(id), { method: 'PATCH', body: { auto_ok: btn.getAttribute('data-next') === '1' } });
+      }
+      await loadIdeas();
+    } catch (e) { window.alert(e.message); }
+  });
+  $('ideasList').addEventListener('change', async function(ev){
+    var sel = ev.target;
+    if (!sel || !sel.getAttribute || !sel.hasAttribute('data-idea-priority')) return;
+    try {
+      await api('/api/ideas/' + encodeURIComponent(sel.getAttribute('data-id')), { method: 'PATCH', body: { priority: Number(sel.value) } });
+      await loadIdeas();
+    } catch (e) { window.alert(e.message); }
+  });
+  $('ideaCreate').addEventListener('submit', async function(ev){
+    ev.preventDefault();
+    $('ideaCreateErr').textContent = '';
+    var body = {
+      title: $('ideaTitle').value.trim(),
+      background: $('ideaBackground').value,
+      minimal_deliverable: $('ideaMinimal').value,
+      priority: Number($('ideaPriority').value),
+      expected_usage_pct: Number($('ideaExpected').value || 0),
+      risk: $('ideaRisk').value,
+      state: $('ideaState').value,
+      external_irreversible: $('ideaExternal').checked,
+      auto_ok: $('ideaAuto').checked,
+      idempotency_key: uuid ? uuid() : ('idea-' + Date.now() + '-' + Math.random().toString(16).slice(2))
+    };
+    try {
+      await api('/api/ideas', { method: 'POST', body: body });
+      $('ideaTitle').value = ''; $('ideaBackground').value = ''; $('ideaMinimal').value = '';
+      await loadIdeas();
+    } catch (e) { $('ideaCreateErr').textContent = e.message; }
+  });
 
   function renderPause(){
     $('pauseBadge').textContent = state.paused ? 'PAUSED (agent停止中)' : 'RUNNING';
