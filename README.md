@@ -412,6 +412,57 @@ P0 管制塔の上に、実運用で必要な契約・claim・起床制御・CLI
 - `test/reply-routing.test.ts`: 純粋関数 `decideAgentDiscussRouting`（既定none、disabled broadcast、明示指名/owner/self、reply_policy=required、root single継承・broadcast/none/legacy→none）、API実測（owner→single→返信で他agent非起床・未読維持・owner閲覧・返信チェーン継承・cant即時拡大、broadcast root返信none、agent新規discuss既定none、明示指名single起床、required broadcast、task必須ack即時、routing無効時broadcast、バッジroutingフィールド）。
 - `test/routing-badge.test.ts`: 返信バッジ（`宛先=送信者`）と`serializeMessage.routing`。
 
+## Needs you ライフサイクル修正（終了イベントで自動消滅＋一括掃除）
+
+### 調査表（種別 × 生成 × 消滅 × 残留原因）
+
+| kind | 生成条件 | 修正後の消滅条件 | 従来の残留・重複原因 |
+|---|---|---|---|
+| `approval_request` | `type=approval_request` かつ `approval_status=pending`、削除/上書き/アーカイブ外 | ownerが承認/拒否（既存）、削除、supersede、アーカイブ、手動resolve不可（decision必須） | 未決の古い承認が残る。アーカイブ済みも対象だった |
+| `ask` | `ask_status=pending`、削除/上書き/アーカイブ外 | ownerが回答（既存）、削除、supersede、アーカイブ | **期限切れaskが1件ずつ永久に残る**（回答しない限り消えず、resolveも不可） |
+| `gate` | `gate_status=open` | owner decision記録（`meta.source_id` または**同一スレッドのdecision**）、削除、アーカイブ。resolve不可（既存維持） | スレッドにdecisionを書いてもsource_idなしだと消えなかった |
+| `discuss` (`assignee=owner`) | owner宛discuss、スレッドに後続owner発言なし | ownerが同スレッドに返信（既存）、手動resolve、削除、アーカイブ | 未返信の古い相談が残る（cleanup対象） |
+| `ack_cant` | `acks.state='cant'`、task未done、承認未決、ask未回答 | 同agentがackを変更（working/no_reply）、task done、**task担当が別agentへ変更**、アーカイブ、手動resolve | 担当変更後も旧担当のcantが残った |
+| `stale_working` (task) | task未doneかつdoing or 現担当working ack、30分超無更新 | 現担当の新しいworking ack（鮮度更新）、**現担当のcant/no_reply ack**、task done、担当変更（dispatch更新）、アーカイブ、手動resolve | 旧担当のworking ackを集計し、新担当のtodoタスクでもstale扱いになった |
+| `stale_working` (非task) | working ackが30分超無更新、承認未決/ask未回答/アーカイブ外 | 同agentのworking再ack（鮮度更新）、no_reply/cantへ変更、削除、アーカイブ、手動resolve | old working ackが永久にNeeds youへ残る（cleanup対象） |
+| `agent_stale` | heartbeat silent、未revoked、agent解決なし | heartbeat復帰（`clearAgentResolution`＋非silent）、revoked、手動resolve | 復帰時は既存で消滅。**メッセージ無しagentのchannel_id=''** でチャンネル色合計と件数不一致 |
+| `waiting`（参考・Needs you外） | `meta.waiting` / `meta.kind=waiting`、task未done、アーカイブ外 | 手動resolve、task done、削除、アーカイブ | — |
+
+追加で直した件数不整合: アーカイブ済みチャンネルの項目を全クエリから除外。`agent_stale`（メッセージ無し）は `channel_id='general'` として集計し、`needs.counts.needs == needs.items.length == Σ channel_states[].needs_count` を保証。`counts.by_kind` / `/api/needs-you.by_kind` / `/api/status.counts.needs_you_by_kind` を追加（同じsnapshotから算出）。
+
+**期限切れaskの扱い**: 自動削除・自動回答はしない（既存の「自動決定しない」維持）。**同一チャンネルの期限切れ未回答askを1件に集約**する（最新の期限切れaskを代表として表示し、`meta.aggregated_count` / `aggregated_message_ids` に全件を保持。代表へ回答すると残件で再集約され、0件で消滅）。理由: 1件ずつ並べるとNeeds youが無限に増える一方、自動で消すと未回答の質問を見落とすため、可視性を保ったまま件数だけ抑える。
+
+### 一括掃除（owner専用・dry-run → apply）
+
+`POST /api/needs/cleanup`（owner認証のみ。agentは403 `owner_only`）。**デフォルトはdry-run**（`apply:false`）。
+
+```sh
+# dry-run（何も書き込まない。対象件数・内訳・サンプル20件・除外内訳を表示）
+curl -sS -X POST "$BASE/api/needs/cleanup" -H "Authorization: Bearer $OWNER_TOKEN" \
+  -H 'content-type: application/json' -d '{"apply":false}' | jq .
+
+# 実行（既定72時間より古いものだけ。kinds/older_than_hoursで絞れる）
+curl -sS -X POST "$BASE/api/needs/cleanup" -H "Authorization: Bearer $OWNER_TOKEN" \
+  -H 'content-type: application/json' -d '{"apply":true,"older_than_hours":72}' | jq .
+```
+
+- 対象（`kinds` 既定）: `discuss` / `ack_cant` / `stale_working` / `waiting` のうち、**その項目の経過時間（discuss等は作成から、cantはack更新から、stale_workingは最終activityから）が `older_than_hours`（既定72、1〜2160）以上**のもの。
+- 除外（誤削除防止）: `approval_request`（ownerの承認/拒否のみ）、`ask`（回答のみ。期限切れは集約表示）、`gate`（owner decision記録のみ）、`agent_stale`（heartbeat復帰のみ）。パラメータ `kinds` にこれらは指定不可（400）。
+- 実行内容: `message_resolutions` に解決行を追加するだけ（メッセージ・ack・gate状態は削除/変更しない）。agentへの`resolved`イベントは送らない（過去在庫の掃除で起床させない）。再実行は冪等（2回目は resolved=0）。`audit_log` に `needs.bulk_cleanup` を記録。
+
+### Web UI（スレッド内の要判断マーカー / フィルタ / ジャンプ）
+
+- `renderMessage`: `/api/status.needs_you` から作った `state.needsByMessage` を使い、該当メッセージへ **「要判断: 種別ラベル」** バッジ（`needs-mark`、色＋文字で種別を併記）を表示。項目が終了してstatusから消えるとバッジも消える。
+- フィード/スレッド上部に **「要判断のみ」** トグルボタン。ONで要判断のあるメッセージだけ表示（アイテムが終了すると即対象から外れる）。チャンネル切替時はOFFへ戻す。
+- Needs youペインの「開く」で元チャンネル/スレッドへジャンプし、対象メッセージへ `needs-highlight`（枠＋フラッシュ）＋scrollIntoView。4秒でハイライト解除。
+- Needs youペインの件数行に `by_kind` 内訳を表示。ヘッダーバッジ・チャンネル状態色バッジ・ペイン件数・スレッド目印はすべて同じサーバsnapshot（`/api/status` と `/api/needs-you`）から算出。
+
+### D1行読み取り（lifecycle）
+
+- **poll/signal: 追加クエリ0**（変更なし）。
+- `getControlTowerSnapshot`: クエリ数は既存と同数（`ackAgg` 集計クエリを削除し、taskの現担当ackをLEFT JOINで取得する形へ置換）。アーカイブ除外のJOIN追加のみ。`by_kind` は取得済みneedsのJS集計（追加0）。
+- cleanup（dry-run）: snapshot 1回 + 必要なら解決行INSERT（apply時のみ、対象件数分）。owner操作のon-demandのみ。
+
 ## セットアップ
 
 前提: Node 20+、Cloudflare アカウント、`npx wrangler login` 済み。

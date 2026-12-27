@@ -946,7 +946,8 @@ async function main() {
   const appEText = await appE.res.text();
   check('UI: Needs you pane / channel state colors / notify button served',
     appE.status === 200 && appEText.includes('id="needsPane"') && appEText.includes('id="needsList"') &&
-      appEText.includes('id="waitingList"') && appEText.includes('id="notifyBtn"') &&
+      appEText.includes('id="waitingList"') && appEText.includes('id="needsOnlyBtn"') && appEText.includes('needs-mark') &&
+      appEText.includes('id="notifyBtn"') &&
       appEText.includes('通知不可（未設定）') && appEText.includes('channelStateBanner') && appEText.includes('cs-needs-decision'), null);
   check('UI: voice input mic button / transient status / ja-JP fixed / no meta row served',
     appE.status === 200 && appEText.includes('id="voiceBtn"') && appEText.includes('id="voiceStatus" class="voiceStatus" hidden') &&

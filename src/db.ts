@@ -1954,6 +1954,19 @@ export async function clearTaskGateByDecision(
   return Number(res.meta?.changes ?? 0) > 0;
 }
 
+// Owner decision recorded in a thread clears open gates of that thread
+// (root task id or any task with thread_id = root).
+export async function listOpenGateMessageIdsInThread(db: D1Database, rootId: string): Promise<string[]> {
+  const res = await db
+    .prepare(
+      `SELECT id FROM messages
+        WHERE gate_status = 'open' AND deleted_at IS NULL AND (id = ? OR thread_id = ?)`,
+    )
+    .bind(rootId, rootId)
+    .all<{ id: string }>();
+  return res.results.map((r) => r.id);
+}
+
 // --- control tower (Needs you / Waiting / channel state) ---
 
 export interface ControlTowerSnapshot {
@@ -1961,7 +1974,7 @@ export interface ControlTowerSnapshot {
   needs: NeedsItem[];
   waiting: WaitingItem[];
   channels: ChannelStateView[];
-  counts: { needs: number; waiting: number };
+  counts: { needs: number; waiting: number; by_kind: Record<string, number> };
 }
 
 export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Promise<ControlTowerSnapshot> {
@@ -1975,22 +1988,27 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
     .all<{ channel_id: string; last_seq: number }>();
   const ownerCursor = new Map(ownerCursorRes.results.map((r) => [r.channel_id, Number(r.last_seq ?? 0)]));
 
+  // Active (non-archived) channels only: archived rooms are read-only history
+  // and must not keep Needs-you / channel-state items alive.
   const candidates = await db
     .prepare(
-      `SELECT * FROM messages
-       WHERE deleted_at IS NULL AND superseded_by IS NULL
-         AND (type = 'approval_request' OR ask_status IS NOT NULL
-              OR (type = 'discuss' AND assignee_id = 'owner' AND ask_status IS NULL)
-              OR gate_status = 'open')
-       ORDER BY seq ASC LIMIT 500`,
+      `SELECT m.* FROM messages m
+       JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
+       WHERE m.deleted_at IS NULL AND m.superseded_by IS NULL
+         AND (m.type = 'approval_request' OR m.ask_status IS NOT NULL
+              OR (m.type = 'discuss' AND m.assignee_id = 'owner' AND m.ask_status IS NULL)
+              OR m.gate_status = 'open')
+       ORDER BY m.seq ASC LIMIT 500`,
     )
     .all<MessageRow>();
 
   const ownerReplies = await db
     .prepare(
-      `SELECT COALESCE(thread_id, id) AS root, MAX(seq) AS max_seq
-       FROM messages WHERE sender_id = 'owner' AND deleted_at IS NULL
-       GROUP BY COALESCE(thread_id, id)`,
+      `SELECT COALESCE(m.thread_id, m.id) AS root, MAX(m.seq) AS max_seq
+       FROM messages m
+       JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
+       WHERE m.sender_id = 'owner' AND m.deleted_at IS NULL
+       GROUP BY COALESCE(m.thread_id, m.id)`,
     )
     .all<{ root: string; max_seq: number }>();
   const ownerReplyMax = new Map(ownerReplies.results.map((r) => [r.root, Number(r.max_seq ?? 0)]));
@@ -1998,18 +2016,25 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
   const cantRows = await db
     .prepare(
       `SELECT m.*, a.agent_id AS ack_agent_id, a.note AS ack_note, a.updated_at AS ack_updated_at
-       FROM acks a JOIN messages m ON m.id = a.message_id
+       FROM acks a
+       JOIN messages m ON m.id = a.message_id
+       JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
        WHERE a.state = 'cant' AND m.deleted_at IS NULL AND m.superseded_by IS NULL
        ORDER BY m.seq DESC LIMIT 200`,
     )
     .all<MessageRow & { ack_agent_id: string; ack_note: string; ack_updated_at: string }>();
 
+  // Task stale-working uses the CURRENT assignee's ack only (an old assignee's
+  // working ack after reassignment must not keep the stale item alive).
   const taskRows = await db
     .prepare(
       `SELECT m.*, d.dispatch_id AS d_dispatch_id, d.status AS d_status,
-              d.created_at AS d_created_at, d.updated_at AS d_updated_at
+              d.created_at AS d_created_at, d.updated_at AS d_updated_at,
+              a.state AS assignee_ack_state, a.updated_at AS assignee_ack_updated_at
        FROM messages m
+       JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
        LEFT JOIN task_dispatches d ON d.message_id = m.id AND d.status = 'active'
+       LEFT JOIN acks a ON a.message_id = m.id AND a.agent_id = m.assignee_id
        WHERE m.type = 'task' AND m.deleted_at IS NULL AND m.superseded_by IS NULL AND COALESCE(m.task_status, 'todo') != 'done'
        ORDER BY m.seq DESC LIMIT 300`,
     )
@@ -2019,22 +2044,17 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
         d_status: string | null;
         d_created_at: string | null;
         d_updated_at: string | null;
+        assignee_ack_state: string | null;
+        assignee_ack_updated_at: string | null;
       }
     >();
-
-  const ackAgg = await db
-    .prepare(
-      `SELECT message_id, MAX(updated_at) AS last_ack_at,
-              SUM(CASE WHEN state = 'working' THEN 1 ELSE 0 END) AS working_n
-       FROM acks GROUP BY message_id`,
-    )
-    .all<{ message_id: string; last_ack_at: string | null; working_n: number }>();
-  const ackAggMap = new Map(ackAgg.results.map((r) => [r.message_id, r]));
 
   const workingAcks = await db
     .prepare(
       `SELECT a.agent_id AS ack_agent_id, a.note AS ack_note, a.updated_at AS ack_updated_at, m.*
-       FROM acks a JOIN messages m ON m.id = a.message_id
+       FROM acks a
+       JOIN messages m ON m.id = a.message_id
+       JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
        WHERE a.state = 'working' AND m.deleted_at IS NULL AND m.superseded_by IS NULL
        ORDER BY a.updated_at DESC LIMIT 200`,
     )
@@ -2042,14 +2062,16 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
 
   const waitRows = await db
     .prepare(
-      `SELECT * FROM messages
-       WHERE deleted_at IS NULL AND superseded_by IS NULL AND type IN ('task', 'notify', 'discuss')
-       ORDER BY seq DESC LIMIT 500`,
+      `SELECT m.* FROM messages m
+       JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
+       WHERE m.deleted_at IS NULL AND m.superseded_by IS NULL AND m.type IN ('task', 'notify', 'discuss')
+       ORDER BY m.seq DESC LIMIT 500`,
     )
     .all<MessageRow>();
 
   const needs: NeedsItem[] = [];
   const waiting: WaitingItem[] = [];
+  const expiredAskByChannel = new Map<string, NeedsItem[]>();
 
   const mkBase = (m: MessageRow, rootId: string) => {
     const readCursor = ownerCursor.get(m.channel_id) ?? 0;
@@ -2125,7 +2147,8 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
         ? meta.options.filter((o): o is string => typeof o === 'string')
         : [];
       const deadlineMs = deadlineRaw ? Date.parse(deadlineRaw) : null;
-      needs.push({
+      const askExpired = !!(deadlineMs !== null && deadlineMs <= nowMs);
+      const askItem: NeedsItem = {
         ...base,
         item_key: key,
         kind: 'ask',
@@ -2135,10 +2158,17 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
         detail: m.body,
         options: opts.map((label, idx) => ({ id: `option:${idx}`, label, option_index: idx, option: label })),
         deadline: deadlineRaw,
-        expired: !!(deadlineMs !== null && deadlineMs <= nowMs),
+        expired: askExpired,
         deadline_ms: deadlineMs,
         responsible_agent_id: m.sender_id !== 'owner' ? m.sender_id : null,
-      });
+      };
+      if (askExpired) {
+        const list = expiredAskByChannel.get(m.channel_id) ?? [];
+        list.push(askItem);
+        expiredAskByChannel.set(m.channel_id, list);
+      } else {
+        needs.push(askItem);
+      }
       continue;
     }
 
@@ -2164,10 +2194,43 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
     }
   }
 
+  // Expired pending asks: aggregate per channel into one item (keeps visibility
+  // of overdue questions without letting hundreds of expired asks pile up).
+  // They stay pending (never auto-answered); answering the representative
+  // shrinks the group. Single expired ask keeps the original item shape.
+  for (const [channelId, items] of expiredAskByChannel) {
+    items.sort((a, b) => b.seq - a.seq);
+    const rep = items[0];
+    if (items.length === 1) {
+      needs.push(rep);
+      continue;
+    }
+    const counts = items.length;
+    const preview = items
+      .slice(0, 3)
+      .map((i) => `#${i.seq} ${String(i.title).replace(/^質問: /, '').slice(0, 60)}`)
+      .join(' / ');
+    needs.push({
+      ...rep,
+      title: `期限切れ質問 ${counts}件: ${String(rep.title).replace(/^質問: /, '').slice(0, 80)}`,
+      decision: `期限切れask ${counts}件（最新を表示。回答は各メッセージで）`,
+      detail: `${counts}件の期限切れaskが未回答です（チャンネル ${channelId}）: ${preview}${counts > 3 ? ' ほか' : ''}`,
+      meta: {
+        ...(rep.meta ?? {}),
+        aggregated_count: counts,
+        expired_ask_count: counts,
+        aggregated_message_ids: items.map((i) => i.message_id),
+        aggregated_seqs: items.map((i) => i.seq),
+      },
+    });
+  }
+
   for (const m of cantRows.results) {
     if (m.task_status === 'done') continue;
     if (m.type === 'approval_request' && m.approval_status !== 'pending') continue;
     if (isAskRow(m) && m.ask_status === 'answered') continue;
+    // Reassignment closed the old assignee's cant; stale_working is handled below.
+    if (m.type === 'task' && m.assignee_id && m.assignee_id !== m.ack_agent_id) continue;
     const key = `ack_cant:${m.id}:${m.ack_agent_id}`;
     if (resolutions.has(key)) continue;
     const rootId = m.thread_id ?? m.id;
@@ -2176,6 +2239,7 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
       ...base,
       item_key: key,
       kind: 'ack_cant',
+      age_ms: Math.max(0, nowMs - (Date.parse(m.ack_updated_at) || nowMs)),
       waiting_on: 'owner',
       title: `${m.ack_agent_id} が実行不可 (${m.type})`,
       decision: '実行不可の理由を確認して判断',
@@ -2190,13 +2254,14 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
   }
 
   for (const m of taskRows.results) {
-    const agg = ackAggMap.get(m.id);
-    const workingN = Number(agg?.working_n ?? 0);
-    if (m.task_status !== 'doing' && workingN === 0) continue;
+    const ackState = m.assignee_ack_state;
+    // cant/no_reply from the assignee closes stale_working (cant has its own item).
+    if (ackState && ackState !== 'working') continue;
+    if (m.task_status !== 'doing' && ackState !== 'working') continue;
     const key = `stale_working:${m.id}`;
     if (resolutions.has(key)) continue;
     const evalRes = evaluateStaleWorking(
-      [m.created_at, m.d_updated_at, m.d_created_at, agg?.last_ack_at ?? null],
+      [m.created_at, m.d_updated_at, m.d_created_at, m.assignee_ack_updated_at ?? null],
       nowMs,
       STALE_WORKING_MS,
     );
@@ -2208,6 +2273,7 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
       ...base,
       item_key: key,
       kind: 'stale_working',
+      age_ms: evalRes.elapsed_ms,
       waiting_on: m.assignee_id || 'owner',
       title: `無更新working: ${m.assignee_id || '?'} — ${m.body.slice(0, 100)}`,
       decision: '再開/差し戻し/停止を判断（30分超 無更新）',
@@ -2236,6 +2302,7 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
       ...base,
       item_key: key,
       kind: 'stale_working',
+      age_ms: evalRes.elapsed_ms,
       waiting_on: m.ack_agent_id,
       title: `無更新working: ${m.ack_agent_id} — ${m.type}`,
       decision: '再開/差し戻し/停止を判断（30分超 無更新）',
@@ -2302,14 +2369,19 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
     const key = `agent_stale:${agent.id}`;
     if (agentResolutions.has(key)) continue;
     const latest = await db
-      .prepare('SELECT * FROM messages WHERE sender_id = ? AND deleted_at IS NULL ORDER BY seq DESC LIMIT 1')
+      .prepare(
+        `SELECT m.* FROM messages m
+         JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
+         WHERE m.sender_id = ? AND m.deleted_at IS NULL ORDER BY m.seq DESC LIMIT 1`,
+      )
       .bind(agent.id)
       .first<MessageRow>();
     const rootId = latest ? latest.thread_id ?? latest.id : '';
     const overdueSec = Math.round(silent.overdue_ms / 1000);
     needs.push({
       link: latest ? messageLink(latest.channel_id, latest.id, rootId) : '#agents',
-      channel_id: latest ? latest.channel_id : '',
+      // agent_stale with no messages belongs to general so channel-state sums match pane counts.
+      channel_id: latest ? latest.channel_id : 'general',
       message_id: latest ? latest.id : '',
       thread_id: latest ? latest.thread_id : null,
       root_id: rootId,
@@ -2391,12 +2463,14 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
     recentlyDoneByChannel,
   });
 
+  const byKind: Record<string, number> = {};
+  for (const n of needs) byKind[n.kind] = (byKind[n.kind] ?? 0) + 1;
   return {
     now,
     needs,
     waiting,
     channels: channelStates,
-    counts: { needs: needs.length, waiting: waiting.length },
+    counts: { needs: needs.length, waiting: waiting.length, by_kind: byKind },
   };
 }
 
