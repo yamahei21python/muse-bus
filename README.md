@@ -196,6 +196,29 @@ P0 管制塔の上に、実運用で必要な契約・claim・起床制御・CLI
 - 保持期間・容量: `GET /api/capacity`（`RETENTION_DAYS` / `CAPACITY_WARN_MESSAGES` / `CAPACITY_WARN_ARTIFACT_BYTES`、alerts）。
 - 停止時予備連絡からの復帰手順: `docs/outage-fallback.md`。
 
+## Phase C1: アイデアボード＋手動claim
+
+- カード項目: `title` / `background`（背景・狙い）/ `minimal_deliverable` / `priority` (0..2, 既定1) / `expected_usage_pct` / `risk` (low|medium|high) / `state` (idea→ready→claimed→done|dropped) / `external_irreversible` / `auto_ok` / `assignee_id` / `progress_link` / `actual_usage_pct` / `failure_reason` / `cooldown_until` / `claimed_at` / `claim_expires_at`。
+- 権限:
+  - `auto_ok` と `priority` は **owner限定**（agentが送ると403 `owner_only`）。
+  - agent は登録（既定 state=idea / priority=1 / auto_ok=false）、claim、作成者または担当として進捗更新・完了/破棄が可能。
+  - owner は全項目・state・担当・auto_ok・priorityを更新可能。
+- API:
+  - `GET /api/ideas?state=&limit=`（auth any、priority降順・上限200、応答に state別 counts）
+  - `GET /api/ideas/:id`
+  - `POST /api/ideas`（`idempotency_key` 任意、同一作成者でdedup）
+  - `PATCH|POST|PUT /api/ideas/:id`（state='claimed' は直接指定不可 → claim API）
+  - `POST /api/ideas/:id/claim` `{ttl_hours?}`（既定24h、`ttl_seconds`も可）
+    - `UPDATE ... WHERE state='ready' OR (state='claimed' AND expired)` の単一SQLで原子的。並列claimは1体のみ成功、他は409 `already_claimed`。同一actorの再claimは200 dedup。
+    - 期限切れは一覧/取得/claim時に `ready` へ復帰（assignee/claimed_at/claim_expires_atクリア）。
+  - `POST /api/ideas/:id/complete` `{state?:'done'|'dropped', progress_link?, actual_usage_pct?, failure_reason?, cooldown_until?}`（claim担当 or owner）
+- Web UI: ヘッダ「アイデア」→ アイデアボード（state別・priority順、登録フォーム、claim/完了/破棄、ownerの自動着手OK・priority操作）。
+- 初期データ: `MUSE_BUS_URL=... MUSE_BUS_TOKEN=<owner> node scripts/seed-ideas.mjs [--auto-ok]`
+  - bus #85（PWA+Watch）と本機能自体を idempotent key で登録。API手順: `POST /api/ideas` に owner token で上記項目を送る。
+- migration: `0009_ideas.sql`（`ideas` テーブルのみ追加、既存表変更なし）。既存本番(0008適用済)は `0009_ideas.sql` のみ適用。
+- D1行読み取り: poll/signal経路に追加クエリなし。`GET /api/ideas` は最大200行 + 期限切れ更新1文、`GET /api/ideas/:id` 1行、claimは更新1文+取得1行（on-demandのみ）。
+- C2自動着手の設計: `docs/phase-c2-autostart-design.md`（C1本番実測後に別patchで実装）。
+
 ## セットアップ
 
 前提: Node 20+、Cloudflare アカウント、`npx wrangler login` 済み。

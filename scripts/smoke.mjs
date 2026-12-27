@@ -762,6 +762,35 @@ async function main() {
   const postAfterUnarch = await call('POST', '/api/messages', { token: ownerToken, body: { channel_id: archCh, type: 'discuss', body: 'back again', idempotency_key: 'smoke-' + randomUUID() } });
   check('archive: posting works after unarchive', postAfterUnarch.status === 201, postAfterUnarch.json);
 
+
+  // --- Phase C1: idea board + manual claim ---
+  const ideaAgentCreate = await call('POST', '/api/ideas', {
+    token: MAC,
+    body: { title: 'smoke idea ' + randomUUID().slice(0, 6), background: 'smoke', idempotency_key: 'smoke-idea-' + randomUUID() },
+  });
+  check('idea: agent can create idea', ideaAgentCreate.status === 201 && ideaAgentCreate.json.idea.state === 'idea', ideaAgentCreate.json);
+  const ideaId = ideaAgentCreate.json && ideaAgentCreate.json.idea && ideaAgentCreate.json.idea.id;
+  const ideaAgentAuto = await call('PATCH', `/api/ideas/${ideaId}`, { token: MAC, body: { auto_ok: true } });
+  check('idea: agent cannot set auto_ok (403 owner_only)', ideaAgentAuto.status === 403 && ideaAgentAuto.json.error === 'owner_only', ideaAgentAuto.json);
+  const ideaAgentPriority = await call('PATCH', `/api/ideas/${ideaId}`, { token: MAC, body: { priority: 2 } });
+  check('idea: agent cannot set priority (403 owner_only)', ideaAgentPriority.status === 403 && ideaAgentPriority.json.error === 'owner_only', ideaAgentPriority.json);
+  const ideaOwnerReady = await call('PATCH', `/api/ideas/${ideaId}`, { token: ownerToken, body: { state: 'ready', auto_ok: true, priority: 2 } });
+  check('idea: owner sets ready/auto_ok/priority', ideaOwnerReady.status === 200 && ideaOwnerReady.json.idea.state === 'ready' && ideaOwnerReady.json.idea.auto_ok === true && ideaOwnerReady.json.idea.priority === 2, ideaOwnerReady.json);
+  const [ideaClaimA, ideaClaimB] = await Promise.all([
+    call('POST', `/api/ideas/${ideaId}/claim`, { token: OPPO, body: {} }),
+    call('POST', `/api/ideas/${ideaId}/claim`, { token: X, body: {} }),
+  ]);
+  const ideaClaimStatuses = [ideaClaimA.status, ideaClaimB.status].sort();
+  const ideaWinnerToken = ideaClaimA.status === 200 ? OPPO : X;
+  check('idea: parallel claim yields exactly one winner (200/409)', ideaClaimStatuses[0] === 200 && ideaClaimStatuses[1] === 409, { a: ideaClaimA.status, b: ideaClaimB.status });
+  const ideaDone = await call('POST', `/api/ideas/${ideaId}/complete`, { token: ideaWinnerToken, body: { state: 'done', progress_link: 'smoke://done', actual_usage_pct: 1 } });
+  check('idea: claimer completes with progress/actual usage', ideaDone.status === 200 && ideaDone.json.idea.state === 'done' && ideaDone.json.idea.actual_usage_pct === 1, ideaDone.json);
+  const ideasList = await call('GET', '/api/ideas?limit=200', { token: MAC });
+  check('idea: list returns cards + state counts', ideasList.status === 200 && Array.isArray(ideasList.json.ideas) && !!ideasList.json.counts && ideasList.json.ideas.some((i) => i.id === ideaId), ideasList.json && ideasList.json.counts);
+  const appIdeasRes = await call('GET', '/app', { raw: true });
+  const appIdeasText = await appIdeasRes.res.text();
+  check('idea: dashboard UI served', appIdeasRes.status === 200 && appIdeasText.includes('id="ideasPane"') && appIdeasText.includes('id="ideasBtn"') && appIdeasText.includes('ideaCard'));
+
   // --- final sanity: unpause ---
   await call('POST', '/api/control/pause', { token: ownerToken, body: { paused: false } });
 
