@@ -118,11 +118,7 @@ export function renderAppHtml(): string {
   #sendBtn:hover { background: #7bb8ff; border-color: #7bb8ff; }
   #sendBtn svg { width: 20px; height: 20px; stroke-width: 2.4; }
   #sendBtn:disabled { opacity: .55; }
-  .composerMeta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; padding: 0 4px; }
-  .composerMeta select { width: auto; font-size: 11px; padding: 2px 5px; }
-  #voiceLang { width: auto; }
-  .voiceAuto { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); white-space: nowrap; cursor: pointer; }
-  .voiceStatus { font-size: 11px; padding: 1px 7px; border-radius: 8px; border: 1px solid var(--line); white-space: nowrap; color: var(--muted); }
+  .voiceStatus { display: inline-block; margin-top: 6px; margin-left: 4px; font-size: 11px; padding: 1px 7px; border-radius: 8px; border: 1px solid var(--line); white-space: nowrap; color: var(--muted); }
   .voiceStatus.vs-listening { border-color: var(--bad); color: var(--bad); font-weight: 600; }
   .voiceStatus.vs-idle { color: var(--muted); }
   .voiceStatus.vs-unsupported, .voiceStatus.vs-denied, .voiceStatus.vs-error { border-color: var(--warn); color: var(--warn); }
@@ -140,14 +136,13 @@ export function renderAppHtml(): string {
   .mattach .mimg { margin-top: 0; max-width: min(320px, 100%); }
   #cDetails { margin-bottom: 6px; }
   #cDetails summary { cursor: pointer; color: var(--muted); font-size: 12px; margin-bottom: 6px; }
-  #charCount { color: var(--muted); font-size: 11px; white-space: nowrap; }
+  #charCount { display: none; }
   #composerErr { color: var(--bad); font-size: 12px; min-height: 16px; margin-top: 4px; }
   @media (max-width: 760px) {
     #composer { padding: 8px 8px 6px; }
     .composerPill { border-radius: 24px; padding: 5px 6px; gap: 4px; }
     .pillIcon { width: 44px; height: 44px; min-width: 44px; }
     .composerPill textarea#cBody { font-size: 16px; padding: 10px 4px; }
-    .composerMeta { gap: 6px; }
   }
   #dropOverlay { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center; background: rgba(20,30,48,.82); color: var(--fg); font-size: 20px; border: 3px dashed var(--accent); pointer-events: none; }
   #dropOverlay.on { display: flex; }
@@ -344,12 +339,8 @@ export function renderAppHtml(): string {
           <button type="submit" id="sendBtn" class="pillIcon sendIcon" title="送信 (Enter)" aria-label="送信" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
         </div>
         <div id="voiceInterim" class="voiceInterim" hidden></div>
-        <div id="composerMeta" class="composerMeta">
-          <span id="voiceStatus" class="voiceStatus vs-idle" hidden>音声入力: 待機中</span>
-          <select id="voiceLang" title="音声認識の言語"><option value="ja-JP" selected>日本語</option><option value="en-US">English</option></select>
-          <label class="voiceAuto" title="音声が確定して1.5秒たったら自動で投稿します（入力欄を編集すると取消）"><input type="checkbox" id="voiceAutoSend" checked> 自動投稿</label>
-          <span id="charCount">0字</span>
-        </div>
+        <span id="voiceStatus" class="voiceStatus" hidden></span>
+        <span id="charCount" hidden>0字</span>
         <div id="attachList"></div>
         <div id="composerErr"></div>
       </form>
@@ -1696,12 +1687,12 @@ export function renderAppHtml(): string {
   // --- voice input (Web Speech API) START ---
   // ブラウザ標準の SpeechRecognition / webkitSpeechRecognition のみ使用。
   // 音声データを muse-bus サーバへ送らない（外部STT API・secret・追加コストなし）。
-  // 確定結果は composer の既存入力へ追記する。「自動投稿」ON（既定）では
-  // 確定後1.5秒の無音で投稿する。入力欄の編集・切替OFF・チャンネル切替で取消。
-  var voice = { supported: false, denied: false, listening: false, recognition: null, lastError: '', channel: null, autoTimer: null, autoChannel: null, appending: false, autoInit: false };
+  // 言語は ja-JP 固定（言語選択UIなし）。確定結果は composer の既存入力へ追記し、
+  // 自動投稿は既定ON（チェックUIなし・固定）。確定後1.5秒の無音で投稿する。
+  // 入力欄の編集・チャンネル切替で取消。
+  var voice = { supported: false, denied: false, listening: false, recognition: null, lastError: '', channel: null, autoTimer: null, autoChannel: null, appending: false, inputInit: false, statusTimer: null };
   function voiceAutoSendEnabled(){
-    var el = $('voiceAutoSend');
-    return !el || !!el.checked;
+    return true;
   }
   function cancelVoiceAutoSend(){
     if (voice.autoTimer) { clearTimeout(voice.autoTimer); voice.autoTimer = null; }
@@ -1729,9 +1720,25 @@ export function renderAppHtml(): string {
   function setVoiceStatus(kind, label){
     var el = $('voiceStatus');
     if (!el) return;
+    if (voice.statusTimer) { clearTimeout(voice.statusTimer); voice.statusTimer = null; }
+    // 待機中/停止中は無表示。必要なとき（認識中・エラー・権限拒否・非対応）だけ出す。
+    if (!label || kind === 'idle') {
+      el.hidden = true;
+      el.className = 'voiceStatus';
+      el.textContent = '';
+      return;
+    }
     el.hidden = false;
     el.className = 'voiceStatus vs-' + kind;
     el.textContent = label;
+    if (kind === 'error') {
+      voice.statusTimer = setTimeout(function(){
+        voice.statusTimer = null;
+        el.hidden = true;
+        el.className = 'voiceStatus';
+        el.textContent = '';
+      }, 4000);
+    }
   }
   function setVoiceInterim(text){
     var el = $('voiceInterim');
@@ -1742,31 +1749,25 @@ export function renderAppHtml(): string {
   }
   function renderVoiceButton(){
     var btn = $('voiceBtn');
-    var lang = $('voiceLang');
     if (!btn) return;
     if (!voice.supported) {
       btn.disabled = true; btn.classList.remove('listening');
       btn.setAttribute('aria-pressed', 'false'); btn.setAttribute('aria-label', '音声入力（非対応）'); btn.title = 'このブラウザは音声入力に非対応です';
-      if (lang) lang.disabled = true;
       return;
     }
     if (voice.denied) {
       btn.disabled = true; btn.classList.remove('listening');
       btn.setAttribute('aria-pressed', 'false'); btn.setAttribute('aria-label', '音声入力（権限拒否）'); btn.title = 'マイク権限が拒否されています（ブラウザ設定で許可してください）';
-      if (lang) lang.disabled = true;
       return;
     }
-    if (lang) lang.disabled = !!voice.listening;
     if (currentArchived()) {
       btn.disabled = true; btn.classList.remove('listening');
       btn.setAttribute('aria-pressed', 'false'); btn.setAttribute('aria-label', '音声入力（アーカイブ中）'); btn.title = 'アーカイブ中は音声入力できません';
-      if (lang) lang.disabled = true;
       return;
     }
     if (state.sending) {
       btn.disabled = true; btn.classList.remove('listening');
       btn.setAttribute('aria-pressed', 'false'); btn.setAttribute('aria-label', '音声入力（送信中）'); btn.title = '送信中は音声入力できません';
-      if (lang) lang.disabled = true;
       return;
     }
     btn.disabled = false;
@@ -1801,13 +1802,13 @@ export function renderAppHtml(): string {
       try { rec.onresult = null; rec.onerror = null; rec.onend = null; rec.abort(); } catch (e) {}
     }
     setVoiceInterim('');
-    if (voice.supported && !voice.denied) setVoiceStatus('idle', '音声入力: 停止中');
+    if (voice.supported && !voice.denied) setVoiceStatus('idle', '');
     renderVoiceButton();
   }
   function stopVoiceRecognition(){
     var rec = voice.recognition;
     if (!rec) { if (voice.listening) abortVoiceRecognition(); return; }
-    setVoiceStatus('idle', '音声入力: 停止中…');
+    setVoiceStatus('idle', '');
     try { rec.stop(); } catch (e) { abortVoiceRecognition(); return; }
     scheduleVoiceAutoSend();
   }
@@ -1817,8 +1818,7 @@ export function renderAppHtml(): string {
     var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) return;
     var rec = new SR();
-    var langEl = $('voiceLang');
-    rec.lang = (langEl && langEl.value) ? langEl.value : 'ja-JP';
+    rec.lang = 'ja-JP';
     rec.continuous = true;
     rec.interimResults = true;
     rec.maxAlternatives = 1;
@@ -1856,7 +1856,7 @@ export function renderAppHtml(): string {
       } else if (code === 'network') {
         setVoiceStatus('error', '音声入力: ネットワークエラー');
       } else if (code === 'no-speech') {
-        setVoiceStatus('idle', '音声入力: 無音で停止');
+        setVoiceStatus('idle', '');
       } else if (code !== 'aborted') {
         setVoiceStatus('error', '音声入力: エラー（' + code + '）');
       }
@@ -1871,7 +1871,7 @@ export function renderAppHtml(): string {
       else if (voice.lastError && voice.lastError !== 'aborted' && voice.lastError !== 'no-speech') {
         // keep the error label set by onerror
       } else if (voice.autoTimer) setVoiceStatus('listening', '音声入力: 自動投稿まで1.5秒（編集で取消）');
-      else setVoiceStatus('idle', '音声入力: 停止中');
+      else setVoiceStatus('idle', '');
       renderVoiceButton();
     };
     try {
@@ -1908,7 +1908,7 @@ export function renderAppHtml(): string {
               setVoiceStatus('denied', '音声入力: マイク権限が拒否されています');
             } else if (st.state === 'granted' && voice.denied) {
               voice.denied = false;
-              setVoiceStatus('idle', '音声入力: 停止中');
+              setVoiceStatus('idle', '');
             }
             renderVoiceButton();
           };
@@ -1917,20 +1917,11 @@ export function renderAppHtml(): string {
     } catch (e) {}
   }
   function initVoiceInput(){
-    if (!voice.autoInit) {
-      voice.autoInit = true;
-      var autoEl = $('voiceAutoSend');
-      try {
-        var stored = (typeof localStorage !== 'undefined') ? localStorage.getItem('muse-bus-voice-auto-send') : null;
-        if (autoEl && stored !== null) autoEl.checked = stored !== '0';
-      } catch (e) {}
-      if (autoEl && autoEl.addEventListener) autoEl.addEventListener('change', function(){
-        try { if (typeof localStorage !== 'undefined') localStorage.setItem('muse-bus-voice-auto-send', autoEl.checked ? '1' : '0'); } catch (e) {}
-        if (!autoEl.checked) { cancelVoiceAutoSend(); setVoiceStatus('idle', '音声入力: 自動投稿OFF（手動送信）'); }
-      });
+    if (!voice.inputInit) {
+      voice.inputInit = true;
       var bodyEl = $('cBody');
       if (bodyEl && bodyEl.addEventListener) bodyEl.addEventListener('input', function(){
-        if (!voice.appending && voice.autoTimer) { cancelVoiceAutoSend(); setVoiceStatus('idle', '音声入力: 自動投稿を取消しました'); }
+        if (!voice.appending && voice.autoTimer) { cancelVoiceAutoSend(); setVoiceStatus('idle', ''); }
       });
     }
     var SR = (typeof window !== 'undefined') ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null;
@@ -1948,12 +1939,11 @@ export function renderAppHtml(): string {
       return;
     }
     voice.supported = true;
-    setVoiceStatus('idle', '音声入力: 待機中');
+    setVoiceStatus('idle', '');
     renderVoiceButton();
     checkMicPermission();
   }
   $('voiceBtn').onclick = voiceButtonClick;
-  $('voiceLang').addEventListener('change', function(){ if (voice.listening) stopVoiceRecognition(); });
   // --- voice input (Web Speech API) END ---
 
   // --- Phase E: Web Push notification ON button ---
