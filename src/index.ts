@@ -59,6 +59,7 @@ import {
   buildRoutingPrompt,
   computeEscalationAtMs,
   computeRoutingOutcome,
+  decideAgentDiscussRouting,
   decideLiveRouting,
   isRoutingTarget,
   resolveRoutingEnabled,
@@ -1592,6 +1593,7 @@ async function resolveMessageRouting(
     type: string;
     body: string;
     assigneeId: string | null;
+    replyPolicy: string | null;
     channel: { id: string; topic?: string | null; access?: string | null };
     threadRoot: string | null;
     nowMs: number;
@@ -1603,13 +1605,47 @@ async function resolveMessageRouting(
     routing_escalate_at: null,
     record: null,
   };
-  if (!isRoutingTarget({ sender_id: params.senderId, type: params.type })) return none;
+  const ownerOrTask = isRoutingTarget({ sender_id: params.senderId, type: params.type });
+  const agentDiscuss = params.senderId !== 'owner' && params.type === 'discuss';
+  if (!ownerOrTask && !agentDiscuss) return none;
   const controls = await db.getControlSettings(env.DB);
   if (controls.paused) return none;
   const enabled = resolveRoutingEnabled(env, controls.routingEnabledSetting);
   const escalationRaw = env.ROUTING_ESCALATION_MS;
   const escalateAtMs = computeEscalationAtMs(params.nowMs, escalationRaw);
   const escalationMs = escalateAtMs - params.nowMs;
+
+  // Phase F: deterministic agent-discuss routing (no Gemini call, no extra
+  // writes). Reply routing rides the existing messages.routing_* columns, so
+  // /api/signal needs no new queries or tables.
+  if (agentDiscuss) {
+    let rootRouting: { routing_mode: string | null; routing_target: string | null } | null = null;
+    if (params.threadRoot) {
+      // On-demand (message post only): inherit the thread-root routing.
+      const root = await db.getMessage(env.DB, params.threadRoot);
+      if (root && !root.deleted_at && root.channel_id === params.channel.id) {
+        rootRouting = { routing_mode: root.routing_mode ?? null, routing_target: root.routing_target ?? null };
+      }
+    }
+    const d = decideAgentDiscussRouting({
+      senderId: params.senderId,
+      type: params.type,
+      assigneeId: params.assigneeId,
+      replyPolicy: params.replyPolicy,
+      threadRoot: params.threadRoot,
+      rootRouting,
+      routingEnabled: enabled,
+    });
+    if (!d) return none;
+    return {
+      routing_mode: d.routing_mode,
+      routing_target: d.routing_mode === 'single' ? d.routing_target : null,
+      routing_escalate_at:
+        d.routing_mode === 'single' && d.escalate ? new Date(escalateAtMs).toISOString() : null,
+      record: null,
+    };
+  }
+
   const model = env.ROUTING_MODEL || ROUTING_MODEL_DEFAULT;
 
   let decision: LiveRoutingDecision;
@@ -1896,6 +1932,7 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     type: input.type,
     body: bodyText,
     assigneeId: input.assignee_id ?? null,
+    replyPolicy: input.reply_policy ?? null,
     channel,
     threadRoot,
     nowMs,
@@ -1932,9 +1969,10 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
   if (routing.record) {
     const rec = routing.record;
     const d = rec.decision;
+    const routingActor = auth.kind === 'owner' ? 'owner' : auth.actor;
     await db.insertRoutingDecisionIfNew(env.DB, {
       message_id: result.row.id,
-      judged_by: 'owner',
+      judged_by: routingActor,
       model: rec.model,
       rule_version: rec.rule_version,
       choice: d.choice,
@@ -1957,7 +1995,7 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     });
     await db.audit(
       env.DB,
-      'owner',
+      routingActor,
       'routing.live',
       {
         id: result.row.id,

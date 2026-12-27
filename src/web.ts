@@ -872,7 +872,15 @@ export function renderAppHtml(): string {
     var r = m.routing;
     if (!r || !r.mode) return '';
     var label, cls;
-    if (r.mode === 'single') { label = '→ ' + displayName(r.target || ''); cls = 'routing-single'; }
+    if (r.mode === 'single') {
+      if (r.target && r.target === m.sender_id) {
+        label = '誰も起こさない（宛先=送信者 ' + displayName(r.target) + '）';
+        cls = 'routing-none';
+      } else {
+        label = '→ ' + displayName(r.target || '');
+        cls = 'routing-single';
+      }
+    }
     else if (r.mode === 'broadcast') { label = '全員起床'; cls = 'routing-broadcast'; }
     else if (r.mode === 'none') { label = '誰も起こさない'; cls = 'routing-none'; }
     else return '';
