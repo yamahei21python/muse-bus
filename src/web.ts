@@ -191,6 +191,10 @@ export function renderAppHtml(): string {
   .chStateBanner.cs-done { border-color: var(--ok); }
   #needsBtn.on { background: #29405e; border-color: var(--accent); }
   #needsBadge { border-color: var(--warn); color: var(--warn); margin-left: 3px; }
+  .badge.needs-mark { border-color: var(--warn); color: var(--warn); background: rgba(255,180,84,.12); font-weight: 700; }
+  #needsOnlyBtn.on { background: #29405e; border-color: var(--warn); color: var(--warn); }
+  .msg.needs-highlight { outline: 2px solid var(--warn); outline-offset: 2px; animation: needsFlash 1s ease-in-out 3; }
+  @keyframes needsFlash { 0%,100% { box-shadow: 0 0 0 0 rgba(255,180,84,0); } 50% { box-shadow: 0 0 0 6px rgba(255,180,84,.28); } }
   .needsPane { flex: 1; overflow-y: auto; padding: 12px; }
   .needsTop { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
   .needsTop h2 { margin: 0; font-size: 16px; }
@@ -311,6 +315,7 @@ export function renderAppHtml(): string {
         <input id="searchInput" placeholder="全文検索 (FTS)">
         <button id="searchBtn">検索</button>
         <button id="clearSearchBtn" hidden>結果を閉じる</button>
+        <button id="needsOnlyBtn" title="要判断のあるメッセージだけを表示">要判断のみ</button>
       </div>
       <div id="searchResults" hidden></div>
       <div id="feed"></div>
@@ -349,7 +354,7 @@ export function renderAppHtml(): string {
 </div>
 <script>
 (function(){
-  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false, loadGen: 0, ideasView: false, ideas: [], needsView: false, needs: { needs: [], waiting: [], counts: {} }, channelStates: {}, push: {} };
+  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false, loadGen: 0, ideasView: false, ideas: [], needsView: false, needs: { needs: [], waiting: [], counts: {}, by_kind: {} }, needsByMessage: {}, needsSig: '', needsOnly: false, channelStates: {}, push: {} };
   function $(id){ return document.getElementById(id); }
   function esc(s){
     return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function(c){
@@ -666,6 +671,7 @@ export function renderAppHtml(): string {
     if (state.current && state.current !== id) saveDraft();
     state.loadGen++;
     state.current = id;
+    if (state.needsOnly) { state.needsOnly = false; renderNeedsOnlyButton(); }
     state.threadRoot = null;
     state.messages = [];
     state.lastSeq = 0;
@@ -831,10 +837,41 @@ export function renderAppHtml(): string {
   function isNearBottom(){ var f = $('feed'); return (f.scrollHeight - f.scrollTop - f.clientHeight) < 120; }
   function scrollBottom(){ var f = $('feed'); f.scrollTop = f.scrollHeight; }
   function renderFeed(){
-    $('feed').innerHTML = state.messages.length
-      ? state.messages.map(renderMessage).join('')
-      : '<div class="muted">メッセージなし</div>';
+    var list = state.messages;
+    if (state.needsOnly) {
+      list = state.messages.filter(function(m){ return needsForMessage(m.id).length > 0; });
+    }
+    $('feed').innerHTML = list.length
+      ? list.map(renderMessage).join('')
+      : '<div class="muted">' + (state.needsOnly ? '要判断のメッセージなし' : 'メッセージなし') + '</div>';
   }
+  function needsForMessage(id){
+    return (id && state.needsByMessage && state.needsByMessage[id]) || [];
+  }
+  function needsBadgeHtml(m){
+    var list = needsForMessage(m.id);
+    if (!list.length) return '';
+    var seen = {};
+    var labels = [];
+    list.forEach(function(n){
+      var label = NEEDS_KIND_LABELS[n.kind] || n.kind;
+      if (!seen[label]) { seen[label] = 1; labels.push(label); }
+    });
+    var keys = list.map(function(n){ return n.item_key; }).join(', ');
+    return ' <span class="badge needs-mark" data-needs-mark="' + esc(keys) + '" title="Needs you: ' + esc(keys) + '">要判断: ' + esc(labels.join(' / ')) + '</span>';
+  }
+  function renderNeedsOnlyButton(){
+    var b = $('needsOnlyBtn');
+    if (!b) return;
+    b.classList.toggle('on', !!state.needsOnly);
+    b.textContent = state.needsOnly ? '要判断のみ ON' : '要判断のみ';
+    b.title = '要判断のあるメッセージだけを表示（現在のフィード/スレッド）';
+  }
+  $('needsOnlyBtn').onclick = function(){
+    state.needsOnly = !state.needsOnly;
+    renderNeedsOnlyButton();
+    renderFeed();
+  };
   // LINE-style read receipts: an agent has read a message when its channel
   // cursor (last_read_seq from /api/status) reached the message seq, or it
   // acked the message. Sender is excluded.
@@ -894,6 +931,7 @@ export function renderAppHtml(): string {
     h += '<div class="mhead"><span class="seq">#' + dispNo(m) + '</span><span class="badge">' + esc(m.type) + '</span>';
     if (m.priority > 0) h += '<span class="badge prio p' + m.priority + '">P' + m.priority + '</span>';
     h += routingBadge(m);
+    h += needsBadgeHtml(m);
     h += '<span class="sender">' + esc(displayName(m.sender_id)) + '</span><span>' + esc(fmtDateTime(m.created_at)) + '</span>';
     if (m.thread_id) h += '<span class="badge">thread ' + esc(refNo(m.thread_id)) + '</span>';
     h += '</div>';
@@ -976,6 +1014,20 @@ export function renderAppHtml(): string {
     $('threadCtxHead').innerHTML = state.threadRoot ? ('<span>スレッド表示中: ' + esc(label) + '</span> <button type="button" data-action="clearThread">全表示に戻る</button>') : '';
   }
 
+  function highlightMessage(msgId){
+    if (!msgId) return false;
+    var nodes = document.querySelectorAll('#feed .msg');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (el.getAttribute && el.getAttribute('data-msg-id') === msgId) {
+        el.classList.add('needs-highlight');
+        if (el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        setTimeout(function(){ el.classList.remove('needs-highlight'); }, 4000);
+        return true;
+      }
+    }
+    return false;
+  }
   async function handleActionClick(ev){
     var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-action]') : null;
     if (!btn) return;
@@ -1029,8 +1081,10 @@ export function renderAppHtml(): string {
       } else if (action === 'jump') {
         var ch = btn.getAttribute('data-channel');
         var root = btn.getAttribute('data-root');
+        var jumpMsgId = btn.getAttribute('data-msg') || '';
         if (ch && ch !== state.current) await selectChannel(ch);
         if (root) await openThread(root);
+        if (jumpMsgId) highlightMessage(jumpMsgId);
       }
     } catch (e) { window.alert(e.message); }
   }
@@ -1083,7 +1137,7 @@ export function renderAppHtml(): string {
   function needsJumpHtml(item){
     if (!item.channel_id) return '';
     var root = item.root_id || item.thread_id || item.message_id;
-    return '<button data-action="jump" data-channel="' + esc(item.channel_id) + '" data-root="' + esc(root) + '">開く</button>';
+    return '<button data-action="jump" data-channel="' + esc(item.channel_id) + '" data-root="' + esc(root) + '" data-msg="' + esc(item.message_id || '') + '">開く</button>';
   }
   function renderNeedsCard(item){
     var h = '<div class="needsCard k-' + esc(item.kind) + (item.expired ? ' expired' : '') + '" data-item-key="' + esc(item.item_key) + '">';
@@ -1103,7 +1157,7 @@ export function renderAppHtml(): string {
       (item.options || []).forEach(function(o){
         if (typeof o.option_index === 'number') h += '<button data-needs-answer="' + esc(String(o.option_index)) + '" data-id="' + esc(item.message_id) + '">' + esc(o.label || o.option) + '</button> ';
       });
-      if (!(item.options || []).length) h += '<button data-action="jump" data-channel="' + esc(item.channel_id) + '" data-root="' + esc(item.root_id || item.message_id) + '">開いて回答</button> ';
+      if (!(item.options || []).length) h += '<button data-action="jump" data-channel="' + esc(item.channel_id) + '" data-root="' + esc(item.root_id || item.message_id) + '" data-msg="' + esc(item.message_id || '') + '">開いて回答</button> ';
     } else if (item.kind === 'gate') {
       h += '<button data-action="promote" data-id="' + esc(item.message_id) + '" title="owner decisionでgate解除">decision記録（owner）</button> ';
       h += '<span class="muted">※ decision記録のみで解除（解決ボタンなし）</span>';
@@ -1122,11 +1176,26 @@ export function renderAppHtml(): string {
     h += '<div class="nActions"><button data-needs-resolve="' + esc(item.item_key) + '">待機解除/確認済み</button> ' + needsJumpHtml(item) + '</div></div>';
     return h;
   }
+  function rebuildNeedsMap(needs){
+    var map = {};
+    (needs || []).forEach(function(n){
+      if (!n || !n.message_id) return;
+      if (!map[n.message_id]) map[n.message_id] = [];
+      map[n.message_id].push(n);
+    });
+    var sig = JSON.stringify((needs || []).map(function(n){ return [n.item_key, n.message_id, n.kind]; }));
+    var changed = sig !== state.needsSig;
+    state.needsByMessage = map;
+    state.needsSig = sig;
+    return changed;
+  }
   function renderNeeds(){
     var needs = (state.needs && state.needs.needs) || [];
     var waiting = (state.needs && state.needs.waiting) || [];
     var counts = (state.needs && state.needs.counts) || {};
-    $('needsCounts').textContent = '要判断 ' + (counts.needs != null ? counts.needs : needs.length) + ' / 待機 ' + (counts.waiting != null ? counts.waiting : waiting.length);
+    var byKind = (state.needs && state.needs.by_kind) || counts.by_kind || {};
+    var bk = Object.keys(byKind).sort().map(function(k){ return k + ':' + byKind[k]; }).join(' / ');
+    $('needsCounts').textContent = '要判断 ' + (counts.needs != null ? counts.needs : needs.length) + ' / 待機 ' + (counts.waiting != null ? counts.waiting : waiting.length) + (bk ? ' (' + bk + ')' : '');
     $('needsNeedsCount').textContent = String(needs.length);
     $('needsWaitingCount').textContent = String(waiting.length);
     $('needsList').innerHTML = needs.length ? needs.map(renderNeedsCard).join('') : '<div class="muted">なし</div>';
@@ -1135,8 +1204,11 @@ export function renderAppHtml(): string {
   async function loadNeeds(){
     try {
       var data = await api('/api/needs-you');
-      state.needs = { needs: data.needs || [], waiting: data.waiting || [], counts: data.counts || {} };
+      var byKind = data.by_kind || (data.counts && data.counts.by_kind) || {};
+      state.needs = { needs: data.needs || [], waiting: data.waiting || [], counts: data.counts || {}, by_kind: byKind };
+      var changed = rebuildNeedsMap(state.needs.needs);
       renderNeeds();
+      if (changed && state.messages.length && !state.ideasView) renderFeedPreservingScroll();
     } catch (e) { $('needsList').innerHTML = '<div class="err">' + esc(e.message) + '</div>'; }
   }
   function renderNeedsBadge(){
@@ -1302,13 +1374,19 @@ export function renderAppHtml(): string {
       renderAgents(st);
       renderPending();
       renderNeedsBadge();
-      if (state.needsView && st.needs_you) {
+      if (st.needs_you) {
+        var needsList = st.needs_you || [];
+        var byKind = (st.counts && st.counts.needs_you_by_kind) || {};
         state.needs = {
-          needs: st.needs_you || [],
+          needs: needsList,
           waiting: st.waiting || [],
-          counts: { needs: (st.counts && st.counts.needs_you) || 0, waiting: (st.counts && st.counts.waiting) || 0 }
+          counts: { needs: (st.counts && st.counts.needs_you) || needsList.length, waiting: (st.counts && st.counts.waiting) || 0, by_kind: byKind },
+          by_kind: byKind
         };
-        renderNeeds();
+        var needsChanged = rebuildNeedsMap(needsList);
+        if (needsChanged && state.messages.length && !state.needsView && !state.ideasView) renderFeedPreservingScroll();
+        if (state.needsView) renderNeeds();
+        renderNeedsOnlyButton();
       }
       state.agents = (st.agents || []).filter(function(a){ return a.role === 'muse' && !a.revoked_at; });
       if (st.channels) { state.channels = st.channels; renderChannels(); }

@@ -564,6 +564,10 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
     return needsResolveRoute(request, env);
   }
+  if (path === '/api/needs/cleanup' && method === 'POST') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return needsCleanupRoute(request, env);
+  }
   if (path === '/api/channel-states' && method === 'GET') {
     if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
     return channelStatesRoute(env);
@@ -1476,6 +1480,7 @@ async function ownerStatusRoute(env: Env): Promise<Response> {
     counts: {
       pending_approvals: pending.results.length,
       needs_you: tower.counts.needs,
+      needs_you_by_kind: tower.counts.by_kind,
       waiting: tower.counts.waiting,
       working_open: working.length,
       working_stale: working.filter((w) => w.stale).length,
@@ -2028,22 +2033,13 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
       now,
     });
   }
-  if (
-    input.type === 'decision' &&
-    auth.kind === 'owner' &&
-    gateSource &&
-    !gateSource.deleted_at &&
-    gateSource.gate_status === 'open'
-  ) {
-    const cleared = await db.clearTaskGateByDecision(env.DB, {
-      messageId: gateSource.id,
+  if (input.type === 'decision' && auth.kind === 'owner') {
+    await clearGatesOnOwnerDecision(env, {
       decisionId: result.row.id,
+      sourceTaskId: gateSource && !gateSource.deleted_at ? gateSource.id : null,
+      threadRoot,
       now,
     });
-    if (cleared) {
-      await db.audit(env.DB, 'owner', 'gate.clear', { id: gateSource.id, decision_id: result.row.id }, now);
-      await publishMessageUpdate(env, gateSource.id);
-    }
   }
 
   await db.audit(
@@ -2067,6 +2063,38 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     }
   }
   return json({ ok: true, message, deduplicated: false }, 201);
+}
+
+// Owner decision clears open gates linked by meta.source_id OR by thread
+// (root task id / any task whose thread_id is the same root). Publishing the
+// updated task rows keeps the feed badges/gate state live.
+async function clearGatesOnOwnerDecision(
+  env: Env,
+  opts: { decisionId: string; sourceTaskId?: string | null; threadRoot?: string | null; now: string },
+): Promise<number> {
+  const targets = new Set<string>();
+  if (opts.sourceTaskId) {
+    const src = await db.getMessage(env.DB, opts.sourceTaskId);
+    if (src && !src.deleted_at && src.gate_status === 'open') targets.add(src.id);
+  }
+  if (opts.threadRoot) {
+    const ids = await db.listOpenGateMessageIdsInThread(env.DB, opts.threadRoot);
+    for (const id of ids) targets.add(id);
+  }
+  let cleared = 0;
+  for (const id of targets) {
+    const ok = await db.clearTaskGateByDecision(env.DB, {
+      messageId: id,
+      decisionId: opts.decisionId,
+      now: opts.now,
+    });
+    if (ok) {
+      cleared += 1;
+      await db.audit(env.DB, 'owner', 'gate.clear', { id, decision_id: opts.decisionId }, opts.now);
+      await publishMessageUpdate(env, id);
+    }
+  }
+  return cleared;
 }
 
 // Phase E: minimal task gate. Only the owner can place a gate; clearing is
@@ -2803,6 +2831,7 @@ async function needsYouRoute(env: Env): Promise<Response> {
     waiting: snap.waiting,
     channels: snap.channels,
     counts: snap.counts,
+    by_kind: snap.counts.by_kind,
   });
 }
 
@@ -2930,6 +2959,97 @@ async function needsResolveRoute(request: Request, env: Env): Promise<Response> 
     },
     result.inserted ? 201 : 200,
   );
+}
+
+// Phase F lifecycle: owner-only bulk cleanup for accumulated legacy Needs-you
+// items. Default is dry-run; apply requires {"apply": true}. Only manual-
+// resolvable kinds are eligible (approval/ask/gate/agent_stale are excluded:
+// they close via their own decision/answer/decision-record/heartbeat events).
+async function needsCleanupRoute(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const apply = body.apply === true;
+  let olderHours = 72;
+  if (body.older_than_hours !== undefined) {
+    if (typeof body.older_than_hours !== 'number' || !Number.isFinite(body.older_than_hours) || body.older_than_hours < 1 || body.older_than_hours > 2160) {
+      return fail('validation_failed', 'older_than_hours must be 1..2160', 400, { errors: ['invalid_older_than_hours'] });
+    }
+    olderHours = Math.floor(body.older_than_hours);
+  }
+  const allowedKinds = ['discuss', 'ack_cant', 'stale_working', 'waiting'];
+  let kinds = allowedKinds;
+  if (body.kinds !== undefined) {
+    if (!Array.isArray(body.kinds) || body.kinds.length === 0 || body.kinds.some((k) => typeof k !== 'string' || !allowedKinds.includes(k))) {
+      return fail('validation_failed', `kinds must be a non-empty subset of ${allowedKinds.join(',')}`, 400, { errors: ['invalid_kinds'] });
+    }
+    kinds = [...new Set(body.kinds as string[])];
+  }
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const cutoffMs = nowMs - olderHours * 60 * 60 * 1000;
+  const cutoff = new Date(cutoffMs).toISOString();
+  const snap = await db.getControlTowerSnapshot(env.DB, nowMs);
+  const eligible = snap.needs.filter((n) => kinds.includes(n.kind) && n.age_ms >= olderHours * 60 * 60 * 1000);
+  const eligibleByKind: Record<string, number> = {};
+  for (const n of eligible) eligibleByKind[n.kind] = (eligibleByKind[n.kind] ?? 0) + 1;
+  const excludedKinds: Record<string, number> = {};
+  const recentByKind: Record<string, number> = {};
+  for (const n of snap.needs) {
+    if (!allowedKinds.includes(n.kind)) excludedKinds[n.kind] = (excludedKinds[n.kind] ?? 0) + 1;
+    else if (!kinds.includes(n.kind)) excludedKinds[n.kind] = (excludedKinds[n.kind] ?? 0) + 1;
+    else if (n.age_ms < olderHours * 60 * 60 * 1000) recentByKind[n.kind] = (recentByKind[n.kind] ?? 0) + 1;
+  }
+  const samples = eligible.slice(0, 20).map((n) => ({
+    item_key: n.item_key,
+    kind: n.kind,
+    channel_id: n.channel_id,
+    message_id: n.message_id,
+    age_ms: n.age_ms,
+    title: n.title,
+  }));
+  const criteria = {
+    older_than_hours: olderHours,
+    cutoff,
+    kinds,
+    excluded_kinds: ['approval_request', 'ask', 'gate', 'agent_stale'],
+    note: 'only manual-resolvable kinds older than cutoff; resolutions are inserted (messages/acks untouched); no agent events',
+  };
+  let resolved = 0;
+  const resolvedByKind: Record<string, number> = {};
+  if (apply) {
+    for (const item of eligible) {
+      const r = await db.insertResolutionIfNew(env.DB, {
+        itemKey: item.item_key,
+        messageId: item.message_id,
+        kind: item.kind,
+        resolvedBy: 'owner',
+        note: `bulk cleanup older_than_hours=${olderHours}`,
+        resolvedAt: now,
+        idempotencyKey: null,
+      });
+      if (r.inserted) {
+        resolved += 1;
+        resolvedByKind[item.kind] = (resolvedByKind[item.kind] ?? 0) + 1;
+      }
+    }
+    await db.audit(env.DB, 'owner', 'needs.bulk_cleanup', {
+      dry_run: false, older_than_hours: olderHours, cutoff, kinds,
+      eligible: eligible.length, resolved, resolved_by_kind: resolvedByKind,
+    }, now);
+  }
+  return json({
+    ok: true,
+    dry_run: !apply,
+    criteria,
+    total_needs: snap.needs.length,
+    by_kind: snap.counts.by_kind,
+    eligible: eligible.length,
+    eligible_by_kind: eligibleByKind,
+    excluded: { non_resolvable_or_unselected_by_kind: excludedKinds, recent_by_kind: recentByKind },
+    samples,
+    resolved,
+    resolved_by_kind: resolvedByKind,
+  });
 }
 
 async function messageResolveRoute(request: Request, env: Env, messageId: string): Promise<Response> {
@@ -3078,15 +3198,13 @@ async function promoteRoute(request: Request, env: Env, auth: Auth, sourceId: st
   if (result.inserted) {
     sourceMeta.promoted_to = result.row.id;
     await db.updateMessageMeta(env.DB, source.id, sourceMeta);
-    if (auth.kind === 'owner' && source.gate_status === 'open') {
-      const cleared = await db.clearTaskGateByDecision(env.DB, {
-        messageId: source.id,
+    if (auth.kind === 'owner') {
+      await clearGatesOnOwnerDecision(env, {
         decisionId: result.row.id,
+        sourceTaskId: source.id,
+        threadRoot: result.row.thread_id ?? source.thread_id ?? source.id,
         now,
       });
-      if (cleared) {
-        await db.audit(env.DB, 'owner', 'gate.clear', { id: source.id, decision_id: result.row.id }, now);
-      }
     }
     if (source.sender_id !== auth.actor) {
       await db.addAgentEvent(env.DB, source.sender_id, source.id, 'promoted', now, 'high');

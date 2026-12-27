@@ -80,6 +80,14 @@ export interface WaitingItem {
   age_ms: number;
 }
 
+export type NeedsKindCounts = Record<string, number>;
+
+export function summarizeNeedsKinds(needs: NeedsItem[]): NeedsKindCounts {
+  const out: NeedsKindCounts = {};
+  for (const n of needs) out[n.kind] = (out[n.kind] ?? 0) + 1;
+  return out;
+}
+
 export interface ChannelStateView {
   channel_id: string;
   name: string;
