@@ -104,6 +104,14 @@ export function renderAppHtml(): string {
   .crow2 { display: flex; gap: 8px; align-items: flex-end; }
   .crow2 button[type=submit] { padding: 8px 16px; background: #29405e; border-color: var(--accent); }
   #attachBtn { padding: 8px 10px; white-space: nowrap; }
+  #voiceBtn { padding: 8px 10px; white-space: nowrap; }
+  #voiceBtn.listening { background: #3a1c1c; border-color: var(--bad); color: #ffd0d0; }
+  #voiceLang { width: auto; }
+  .voiceStatus { font-size: 11px; padding: 1px 7px; border-radius: 8px; border: 1px solid var(--line); white-space: nowrap; color: var(--muted); }
+  .voiceStatus.vs-listening { border-color: var(--bad); color: var(--bad); font-weight: 600; }
+  .voiceStatus.vs-idle { color: var(--muted); }
+  .voiceStatus.vs-unsupported, .voiceStatus.vs-denied, .voiceStatus.vs-error { border-color: var(--warn); color: var(--warn); }
+  .voiceInterim { font-size: 12px; color: var(--accent); padding: 2px 4px; min-height: 16px; white-space: pre-wrap; word-break: break-word; }
   #attachList { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
   #attachList:empty { margin-top: 0; }
   .attachItem { border: 1px solid var(--line); border-radius: 8px; padding: 2px 8px; font-size: 12px; color: var(--muted); }
@@ -310,9 +318,13 @@ export function renderAppHtml(): string {
           <textarea id="cBody" rows="2" placeholder="本文 (Enter で送信、Shift+Enter で改行、画像は貼り付け可)"></textarea>
           <button type="button" id="attachBtn" title="画像・PDFなどを添付 (25MBまで)">ファイル添付</button>
           <input type="file" id="cFile" multiple hidden>
+          <button type="button" id="voiceBtn" title="音声入力（ブラウザ標準 Web Speech API）" aria-pressed="false">🎤 音声入力</button>
+          <select id="voiceLang" title="音声認識の言語"><option value="ja-JP" selected>日本語</option><option value="en-US">English</option></select>
+          <span id="voiceStatus" class="voiceStatus vs-idle" hidden>音声入力: 待機中</span>
           <span id="charCount">0字</span>
           <button type="submit" id="sendBtn">送信</button>
         </div>
+        <div id="voiceInterim" class="voiceInterim" hidden></div>
         <div id="attachList"></div>
         <div id="composerErr"></div>
       </form>
@@ -416,6 +428,7 @@ export function renderAppHtml(): string {
     $('sendBtn').disabled = on || currentArchived();
     $('sendBtn').textContent = on ? '送信中…' : '送信';
     $('attachBtn').disabled = on || currentArchived();
+    renderVoiceButton();
   }
 
   $('loginBtn').onclick = async function(){
@@ -431,6 +444,7 @@ export function renderAppHtml(): string {
   $('logoutBtn').onclick = async function(){
     try { await api('/api/owner/logout', { method: 'POST' }); } catch (e) {}
     if (state.ws) { try { state.ws.onclose = null; state.ws.close(); } catch (e) {} state.ws = null; }
+    if (voice.listening) abortVoiceRecognition();
     showLogin();
   };
 
@@ -457,6 +471,7 @@ export function renderAppHtml(): string {
     renderChannels();
     await refreshStatus();
     initNotifications();
+    initVoiceInput();
     var hash = (location.hash || '').replace('#ch=', '');
     var firstActive = state.channels.find(function(c){ return !c.archived_at; });
     var initial = state.channels.some(function(c){ return c.id === hash; }) ? hash : (firstActive ? firstActive.id : (state.channels[0] ? state.channels[0].id : ''));
@@ -529,6 +544,8 @@ export function renderAppHtml(): string {
       : '本文 (Enter で送信、Shift+Enter で改行、画像は貼り付け可)';
     $('sendBtn').disabled = archived || state.sending;
     $('attachBtn').disabled = archived || state.sending;
+    if (archived && voice.listening) abortVoiceRecognition();
+    renderVoiceButton();
   }
   $('archiveToggleBtn').onclick = async function(){
     var c = currentChannel();
@@ -618,6 +635,7 @@ export function renderAppHtml(): string {
 
   async function selectChannel(id){
     exitIdeasView();
+    if (voice.listening) abortVoiceRecognition();
     if (state.current && state.current !== id) saveDraft();
     state.loadGen++;
     state.current = id;
@@ -1559,6 +1577,7 @@ export function renderAppHtml(): string {
 
   async function sendMessage(){
     if (state.sending) return;
+    if (voice.listening) abortVoiceRecognition();
     if (currentArchived()) { setComposerError('アーカイブ中は投稿できません（復元してください）'); return; }
     var body = $('cBody').value;
     if (!body.trim() && !pendingFiles.length) { $('cBody').focus(); return; }
@@ -1636,6 +1655,218 @@ export function renderAppHtml(): string {
     ev.preventDefault();
     sendMessage();
   });
+
+  // --- voice input (Web Speech API) START ---
+  // ブラウザ標準の SpeechRecognition / webkitSpeechRecognition のみ使用。
+  // 音声データを muse-bus サーバへ送らない（外部STT API・secret・追加コストなし）。
+  // 確定結果は composer の既存入力へ追記するだけで、自動投稿はしない。
+  var voice = { supported: false, denied: false, listening: false, recognition: null, lastError: '', channel: null };
+  function setVoiceStatus(kind, label){
+    var el = $('voiceStatus');
+    if (!el) return;
+    el.hidden = false;
+    el.className = 'voiceStatus vs-' + kind;
+    el.textContent = label;
+  }
+  function setVoiceInterim(text){
+    var el = $('voiceInterim');
+    if (!el) return;
+    if (!text) { el.hidden = true; el.textContent = ''; return; }
+    el.hidden = false;
+    el.textContent = '認識中（途中結果）: ' + text;
+  }
+  function renderVoiceButton(){
+    var btn = $('voiceBtn');
+    var lang = $('voiceLang');
+    if (!btn) return;
+    if (!voice.supported) {
+      btn.disabled = true; btn.textContent = '🎤 音声入力'; btn.classList.remove('listening');
+      btn.setAttribute('aria-pressed', 'false'); btn.title = 'このブラウザは音声入力に非対応です';
+      if (lang) lang.disabled = true;
+      return;
+    }
+    if (voice.denied) {
+      btn.disabled = true; btn.textContent = '🎤 音声入力'; btn.classList.remove('listening');
+      btn.setAttribute('aria-pressed', 'false'); btn.title = 'マイク権限が拒否されています（ブラウザ設定で許可してください）';
+      if (lang) lang.disabled = true;
+      return;
+    }
+    if (lang) lang.disabled = !!voice.listening;
+    if (currentArchived()) {
+      btn.disabled = true; btn.textContent = '🎤 音声入力'; btn.classList.remove('listening');
+      btn.setAttribute('aria-pressed', 'false'); btn.title = 'アーカイブ中は音声入力できません';
+      if (lang) lang.disabled = true;
+      return;
+    }
+    if (state.sending) {
+      btn.disabled = true; btn.textContent = '🎤 音声入力'; btn.classList.remove('listening');
+      btn.setAttribute('aria-pressed', 'false'); btn.title = '送信中は音声入力できません';
+      if (lang) lang.disabled = true;
+      return;
+    }
+    btn.disabled = false;
+    btn.classList.toggle('listening', !!voice.listening);
+    btn.textContent = voice.listening ? '⏹ 音声停止' : '🎤 音声入力';
+    btn.setAttribute('aria-pressed', voice.listening ? 'true' : 'false');
+    btn.title = voice.listening ? 'クリックで音声認識を停止（送信はされません）' : 'クリックで音声入力開始（ブラウザ標準 Web Speech API・送信はされません）';
+  }
+  function appendVoiceText(text){
+    var t = String(text === null || text === undefined ? '' : text).trim();
+    if (!t) return;
+    if (voice.channel && state.current && voice.channel !== state.current) return;
+    var el = $('cBody');
+    if (!el) return;
+    var cur = el.value || '';
+    var lastCh = cur ? cur.charAt(cur.length - 1) : '';
+    var firstCh = t.charAt(0);
+    var isAscii = function(ch){ return /[A-Za-z0-9]/.test(ch); };
+    var sep = (cur && isAscii(lastCh) && isAscii(firstCh)) ? ' ' : '';
+    el.value = cur + sep + t;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.scrollTop = el.scrollHeight;
+  }
+  function abortVoiceRecognition(){
+    var rec = voice.recognition;
+    voice.listening = false;
+    voice.recognition = null;
+    voice.channel = null;
+    if (rec) {
+      try { rec.onresult = null; rec.onerror = null; rec.onend = null; rec.abort(); } catch (e) {}
+    }
+    setVoiceInterim('');
+    if (voice.supported && !voice.denied) setVoiceStatus('idle', '音声入力: 停止中');
+    renderVoiceButton();
+  }
+  function stopVoiceRecognition(){
+    var rec = voice.recognition;
+    if (!rec) { if (voice.listening) abortVoiceRecognition(); return; }
+    setVoiceStatus('idle', '音声入力: 停止中…');
+    try { rec.stop(); } catch (e) { abortVoiceRecognition(); }
+  }
+  function startVoiceRecognition(){
+    if (!voice.supported || voice.denied || voice.listening) return;
+    if (currentArchived() || state.sending) return;
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return;
+    var rec = new SR();
+    var langEl = $('voiceLang');
+    rec.lang = (langEl && langEl.value) ? langEl.value : 'ja-JP';
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    voice.lastError = '';
+    voice.channel = state.current;
+    voice.recognition = rec;
+    rec.onstart = function(){
+      voice.listening = true;
+      setVoiceStatus('listening', '音声入力: 認識中（話してください）');
+      renderVoiceButton();
+    };
+    rec.onresult = function(ev){
+      var interim = '';
+      var results = (ev && ev.results) || [];
+      var startIdx = (ev && typeof ev.resultIndex === 'number') ? ev.resultIndex : 0;
+      for (var i = startIdx; i < results.length; i++) {
+        var res = results[i];
+        var txt = (res && res[0] && res[0].transcript) ? res[0].transcript : '';
+        if (res && res.isFinal) appendVoiceText(txt);
+        else interim += txt;
+      }
+      setVoiceInterim(interim);
+    };
+    rec.onerror = function(ev){
+      var code = (ev && ev.error) ? ev.error : 'unknown';
+      voice.lastError = code;
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        voice.denied = true;
+        setVoiceStatus('denied', '音声入力: マイク権限が拒否されています');
+      } else if (code === 'audio-capture') {
+        setVoiceStatus('error', '音声入力: マイクが見つかりません');
+      } else if (code === 'network') {
+        setVoiceStatus('error', '音声入力: ネットワークエラー');
+      } else if (code === 'no-speech') {
+        setVoiceStatus('idle', '音声入力: 無音で停止');
+      } else if (code !== 'aborted') {
+        setVoiceStatus('error', '音声入力: エラー（' + code + '）');
+      }
+      renderVoiceButton();
+    };
+    rec.onend = function(){
+      voice.listening = false;
+      voice.recognition = null;
+      voice.channel = null;
+      setVoiceInterim('');
+      if (voice.denied) setVoiceStatus('denied', '音声入力: マイク権限が拒否されています');
+      else if (voice.lastError && voice.lastError !== 'aborted' && voice.lastError !== 'no-speech') {
+        // keep the error label set by onerror
+      } else setVoiceStatus('idle', '音声入力: 停止中');
+      renderVoiceButton();
+    };
+    try {
+      rec.start();
+      voice.listening = true;
+      setVoiceStatus('listening', '音声入力: 開始中…');
+      renderVoiceButton();
+    } catch (e) {
+      voice.recognition = null;
+      voice.listening = false;
+      voice.channel = null;
+      setVoiceStatus('error', '音声入力: 開始できません');
+      renderVoiceButton();
+    }
+  }
+  function voiceButtonClick(){
+    if (voice.listening) stopVoiceRecognition();
+    else startVoiceRecognition();
+  }
+  function checkMicPermission(){
+    if (!navigator.permissions || !navigator.permissions.query) return;
+    try {
+      navigator.permissions.query({ name: 'microphone' }).then(function(st){
+        if (st.state === 'denied') {
+          voice.denied = true;
+          setVoiceStatus('denied', '音声入力: マイク権限が拒否されています');
+          renderVoiceButton();
+        }
+        if (st && ('onchange' in st)) {
+          st.onchange = function(){
+            if (st.state === 'denied') {
+              voice.denied = true;
+              if (voice.listening) abortVoiceRecognition();
+              setVoiceStatus('denied', '音声入力: マイク権限が拒否されています');
+            } else if (st.state === 'granted' && voice.denied) {
+              voice.denied = false;
+              setVoiceStatus('idle', '音声入力: 停止中');
+            }
+            renderVoiceButton();
+          };
+        }
+      }).catch(function(){});
+    } catch (e) {}
+  }
+  function initVoiceInput(){
+    var SR = (typeof window !== 'undefined') ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null;
+    var secure = (typeof window === 'undefined') || (typeof window.isSecureContext === 'undefined') || !!window.isSecureContext;
+    if (!SR) {
+      voice.supported = false;
+      setVoiceStatus('unsupported', '音声入力: 非対応ブラウザ');
+      renderVoiceButton();
+      return;
+    }
+    if (!secure) {
+      voice.supported = false;
+      setVoiceStatus('unsupported', '音声入力: HTTPSが必要');
+      renderVoiceButton();
+      return;
+    }
+    voice.supported = true;
+    setVoiceStatus('idle', '音声入力: 待機中');
+    renderVoiceButton();
+    checkMicPermission();
+  }
+  $('voiceBtn').onclick = voiceButtonClick;
+  $('voiceLang').addEventListener('change', function(){ if (voice.listening) stopVoiceRecognition(); });
+  // --- voice input (Web Speech API) END ---
 
   // --- Phase E: Web Push notification ON button ---
   // Secret未投入 (VAPID未設定) や非対応ブラウザでは無効表示のまま通常動作。
