@@ -31,6 +31,9 @@ npx wrangler d1 execute muse-bus --remote --file=./migrations/0013_d1_read_reduc
 # Existing DB already on 0013: apply 0014
 npx wrangler d1 execute muse-bus --local --file=./migrations/0014_idea_auto_ok_judge.sql
 npx wrangler d1 execute muse-bus --remote --file=./migrations/0014_idea_auto_ok_judge.sql
+# Existing DB already on 0014: apply 0015
+npx wrangler d1 execute muse-bus --local --file=./migrations/0015_task_dag.sql
+npx wrangler d1 execute muse-bus --remote --file=./migrations/0015_task_dag.sql
 
 # 3. verify schema + counts
 node scripts/preflight.mjs --remote
@@ -50,6 +53,7 @@ node scripts/smoke-runtime.mjs "$BASE" "$OWNER_TOKEN"
 | 0012 | `0012_task_gate.sql` | `messages.gate_status/gate_reason/gate_decision_id/gate_updated_at` + partial index for Phase E task gate (additive only) |
 | 0013 | `0013_d1_read_reduction.sql` | D1 read-reduction partial indexes (`acks(state,updated_at)`, pending approval/ask, owner discuss, open tasks, doing tasks, waiting meta, sender seq) + `bus_version` row table (additive only; no existing columns changed) |
 | 0014 | `0014_idea_auto_ok_judge.sql` | `ideas.auto_ok_judge_choice/confidence/reason/at/model/applied` for Gemini Decision auto_ok judgment logs (additive only) |
+| 0015 | `0015_task_dag.sql` | `messages.blocked_by` (JSON dependency task IDs) + `messages.blocked` flag + partial index for task DAG waiting/dispatch gating (additive only) |
 
 ## Rollback
 

@@ -48,6 +48,17 @@ export function parseMeta(raw: string): Record<string, unknown> {
   return {};
 }
 
+export function parseBlockedBy(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === 'string' && v.length > 0);
+  } catch {
+    return [];
+  }
+}
+
 export function serializeAck(a: AckRow) {
   return {
     agent_id: a.agent_id,
@@ -167,6 +178,8 @@ export function serializeMessage(row: MessageRow, acks: AckRow[] = []) {
           updated_at: row.gate_updated_at ?? null,
         }
       : null,
+    blocked_by: parseBlockedBy(row.blocked_by),
+    blocked: !!row.blocked,
     meta,
     idempotency_key: row.idempotency_key,
     created_at: row.created_at,
@@ -565,6 +578,8 @@ export interface InsertMessageInput {
   routing_mode?: string | null;
   routing_target?: string | null;
   routing_escalate_at?: string | null;
+  blocked_by?: string;
+  blocked?: number;
   idempotency_key: string;
   meta: string;
   created_at: string;
@@ -579,8 +594,8 @@ export async function insertMessageIfNew(
       // channel_seq is assigned inside the same statement (channel max+1),
       // so concurrent inserts cannot take the same per-channel number; the
       // unique (channel_id, channel_seq) index is the backstop.
-      `INSERT INTO messages (id, channel_id, sender_id, type, priority, thread_id, body, assignee_id, task_status, approval_status, ask_status, reply_policy, routing_mode, routing_target, routing_escalate_at, idempotency_key, meta, created_at, channel_seq)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      `INSERT INTO messages (id, channel_id, sender_id, type, priority, thread_id, body, assignee_id, task_status, approval_status, ask_status, reply_policy, routing_mode, routing_target, routing_escalate_at, blocked_by, blocked, idempotency_key, meta, created_at, channel_seq)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
               (SELECT COALESCE(MAX(channel_seq), 0) + 1 FROM messages WHERE channel_id = ?)
        ON CONFLICT(sender_id, idempotency_key) DO NOTHING`,
     )
@@ -600,6 +615,8 @@ export async function insertMessageIfNew(
       input.routing_mode ?? null,
       input.routing_target ?? null,
       input.routing_escalate_at ?? null,
+      input.blocked_by ?? '[]',
+      input.blocked ?? 0,
       input.idempotency_key,
       input.meta,
       input.created_at,
@@ -743,7 +760,7 @@ export async function listUnreadMessages(
       `SELECT m.* FROM messages m
        JOIN channels c ON c.id = m.channel_id
        LEFT JOIN cursors cu ON cu.agent_id = ? AND cu.channel_id = m.channel_id
-       WHERE m.deleted_at IS NULL AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)
+       WHERE m.deleted_at IS NULL AND m.blocked = 0 AND m.sender_id != ? AND m.seq > COALESCE(cu.last_seq, 0)
          AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL} ${extra}
        ORDER BY m.seq ASC LIMIT ?`,
     )
@@ -1315,7 +1332,8 @@ export async function getSignalSnapshot(
       `SELECT c.id AS channel_id,
          (SELECT COUNT(*) FROM messages m
            WHERE m.channel_id = c.id AND m.seq > COALESCE(cu.last_seq, 0)
-             AND m.sender_id != ? AND m.deleted_at IS NULL AND m.superseded_by IS NULL) AS unread,
+             AND m.sender_id != ? AND m.deleted_at IS NULL AND m.superseded_by IS NULL
+             AND m.blocked = 0) AS unread,
          (SELECT COALESCE(MAX(m.seq), 0) FROM messages m
            WHERE m.channel_id = c.id AND m.sender_id != ? AND m.deleted_at IS NULL) AS latest_seq,
          COALESCE(cu.last_seq, 0) AS cursor
@@ -1332,7 +1350,7 @@ export async function getSignalSnapshot(
       `SELECT m.id FROM messages m
        JOIN channels c ON c.id = m.channel_id
        LEFT JOIN acks a ON a.message_id = m.id AND a.agent_id = ?
-       WHERE m.assignee_id = ? AND m.deleted_at IS NULL AND m.sender_id != ?
+       WHERE m.assignee_id = ? AND m.deleted_at IS NULL AND m.blocked = 0 AND m.sender_id != ?
          AND m.type IN ('task', 'notify', 'approval_request')
          AND (m.type != 'task' OR COALESCE(m.task_status, 'todo') != 'done')
          AND COALESCE(m.reply_policy, CASE m.type WHEN 'notify' THEN 'required' WHEN 'discuss' THEN 'optional' ELSE 'required' END) = 'required'
@@ -1347,7 +1365,7 @@ export async function getSignalSnapshot(
     .prepare(
       `SELECT COUNT(*) AS n FROM messages m
        JOIN channels c ON c.id = m.channel_id
-       WHERE m.assignee_id = ? AND m.type = 'task' AND m.deleted_at IS NULL
+       WHERE m.assignee_id = ? AND m.type = 'task' AND m.deleted_at IS NULL AND m.blocked = 0
          AND COALESCE(m.task_status, 'todo') != 'done'
          AND ${CHANNEL_VISIBLE_SQL} AND ${CHANNEL_ACTIVE_SQL}`,
     )
@@ -1372,7 +1390,8 @@ export async function getSignalSnapshot(
               COALESCE(m.reply_policy, CASE m.type WHEN 'notify' THEN 'required' WHEN 'discuss' THEN 'optional' ELSE 'required' END) AS reply_policy,
               m.routing_mode, m.routing_target, m.routing_escalate_at
            FROM messages m
-           WHERE m.channel_id = ? AND m.seq > ? AND m.deleted_at IS NULL AND m.sender_id != ? AND m.superseded_by IS NULL
+           WHERE m.channel_id = ? AND m.seq > ? AND m.deleted_at IS NULL AND m.blocked = 0
+             AND m.sender_id != ? AND m.superseded_by IS NULL
            ORDER BY m.seq ASC`,
         )
         .bind(r.channel_id, Number(r.cursor ?? 0), agentId)
@@ -1888,7 +1907,7 @@ export async function getWorkingInventory(db: D1Database, nowMs: number): Promis
        FROM messages m
        LEFT JOIN task_dispatches d ON d.message_id = m.id AND d.status = 'active'
        LEFT JOIN acks a ON a.message_id = m.id AND a.agent_id = m.assignee_id
-       WHERE m.type = 'task' AND m.deleted_at IS NULL AND COALESCE(m.task_status, 'todo') != 'done'
+       WHERE m.type = 'task' AND m.deleted_at IS NULL AND m.blocked = 0 AND COALESCE(m.task_status, 'todo') != 'done'
        ORDER BY m.seq DESC LIMIT 300`,
     )
     .all<Record<string, unknown>>();
@@ -1941,6 +1960,70 @@ export async function setPinned(
     .prepare('UPDATE messages SET pinned_at = ?, pinned_by = ? WHERE id = ?')
     .bind(now, pinnedBy, messageId)
     .run();
+}
+
+// --- Phase P1: task dependency DAG ---
+
+// blocked_by JSON に入る依存先IDをたどり、fromIds から targetId へ到達できるか
+// （= targetId に fromIds 依存を追加すると循環するか）を再帰CTEで判定する。
+export async function hasDependencyPath(
+  db: D1Database,
+  fromIds: string[],
+  targetId: string,
+): Promise<boolean> {
+  if (fromIds.length === 0) return false;
+  if (fromIds.includes(targetId)) return true;
+  const res = await db
+    .prepare(
+      `WITH RECURSIVE reach(id) AS (
+         SELECT value FROM json_each(?)
+         UNION
+         SELECT je.value FROM reach r
+           JOIN messages m ON m.id = r.id AND m.type = 'task' AND m.deleted_at IS NULL
+           JOIN json_each(m.blocked_by) je
+         WHERE json_valid(m.blocked_by)
+       )
+       SELECT 1 AS hit FROM reach WHERE id = ? LIMIT 1`,
+    )
+    .bind(JSON.stringify(fromIds), targetId)
+    .first<{ hit: number }>();
+  return !!res;
+}
+
+export async function listBlockedTasks(db: D1Database): Promise<MessageRow[]> {
+  const res = await db
+    .prepare(
+      `SELECT * FROM messages
+        WHERE type = 'task' AND blocked = 1 AND deleted_at IS NULL AND superseded_by IS NULL
+        ORDER BY seq ASC LIMIT 500`,
+    )
+    .all<MessageRow>();
+  return res.results;
+}
+
+export async function updateTaskDependenciesRow(
+  db: D1Database,
+  input: { id: string; blockedBy: string; blocked: boolean },
+): Promise<void> {
+  await db
+    .prepare('UPDATE messages SET blocked_by = ?, blocked = ? WHERE id = ?')
+    .bind(input.blockedBy, input.blocked ? 1 : 0, input.id)
+    .run();
+}
+
+export async function suspendActiveDispatches(
+  db: D1Database,
+  messageId: string,
+  now: string,
+): Promise<number> {
+  const res = await db
+    .prepare(
+      `UPDATE task_dispatches SET status = 'stale', updated_at = ?
+        WHERE message_id = ? AND status = 'active'`,
+    )
+    .bind(now, messageId)
+    .run();
+  return Number(res.meta?.changes ?? 0);
 }
 
 // --- Phase E: minimal task gate ---
@@ -2171,6 +2254,26 @@ async function buildControlTowerSnapshot(db: D1Database, nowMs: number): Promise
       }
     >();
 
+  // Blocked tasks are Waiting (not Needs you): resolve blocker titles/status
+  // with one on-demand query only when blocked tasks exist (snapshot cached).
+  const blockedTasks = taskRows.results.filter((m) => !!m.blocked);
+  const blockerInfo = new Map<string, { id: string; title: string; status: string }>();
+  if (blockedTasks.length > 0) {
+    const ids = [...new Set(blockedTasks.flatMap((m) => parseBlockedBy(m.blocked_by)))];
+    for (const part of chunks(ids, 40)) {
+      const placeholders = part.map(() => '?').join(',');
+      const rows = await db
+        .prepare(
+          `SELECT id, body, task_status FROM messages WHERE id IN (${placeholders})`,
+        )
+        .bind(...part)
+        .all<{ id: string; body: string; task_status: string | null }>();
+      for (const r of rows.results) {
+        blockerInfo.set(r.id, { id: r.id, title: r.body, status: r.task_status || 'todo' });
+      }
+    }
+  }
+
   const workingAcks = await db
     .prepare(
       `SELECT a.agent_id AS ack_agent_id, a.note AS ack_note, a.updated_at AS ack_updated_at, m.*
@@ -2186,7 +2289,7 @@ async function buildControlTowerSnapshot(db: D1Database, nowMs: number): Promise
     .prepare(
       `SELECT m.* FROM messages m
        JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
-       WHERE m.deleted_at IS NULL AND m.superseded_by IS NULL AND m.type IN ('task', 'notify', 'discuss')
+       WHERE m.deleted_at IS NULL AND m.blocked = 0 AND m.superseded_by IS NULL AND m.type IN ('task', 'notify', 'discuss')
          AND json_valid(m.meta)
          AND (json_extract(m.meta, '$.waiting') IS NOT NULL OR json_extract(m.meta, '$.kind') = 'waiting')
        ORDER BY m.seq DESC LIMIT 200`,
@@ -2378,6 +2481,7 @@ async function buildControlTowerSnapshot(db: D1Database, nowMs: number): Promise
   }
 
   for (const m of taskRows.results) {
+    if (m.blocked) continue; // dependency Waiting, never Needs you stale_working
     const ackState = m.assignee_ack_state;
     // cant/no_reply from the assignee closes stale_working (cant has its own item).
     if (ackState && ackState !== 'working') continue;
@@ -2468,6 +2572,40 @@ async function buildControlTowerSnapshot(db: D1Database, nowMs: number): Promise
       detail: m.body,
       options: [{ id: 'resolve', label: '待機解除/確認済み' }],
       deadline: deadlineRaw && Number.isFinite(Date.parse(deadlineRaw)) ? deadlineRaw : null,
+      responsible_agent_id: m.assignee_id || m.sender_id,
+    });
+  }
+
+  // Task dependency DAG -> Waiting (not Needs you, not gate).
+  for (const m of blockedTasks) {
+    const deps = parseBlockedBy(m.blocked_by);
+    if (deps.length === 0) continue;
+    const key = `waiting:${m.id}`;
+    if (resolutions.has(key)) continue;
+    const rootId = m.thread_id ?? m.id;
+    const base = mkBase(m, rootId);
+    const details = deps.map((id) => {
+      const info = blockerInfo.get(id);
+      const status = info?.status || 'missing';
+      const title = info?.title ? info.title.slice(0, 80) : '(unknown task)';
+      return `${id} [${status}] ${title}`;
+    });
+    waiting.push({
+      ...base,
+      item_key: key,
+      kind: 'waiting',
+      wait_type: 'task_dependency',
+      waiting_on: deps.join(','),
+      blocked_by: deps,
+      waiting_on_tasks: deps.map((id) => {
+        const info = blockerInfo.get(id);
+        return { id, title: info?.title || '', status: info?.status || 'missing' };
+      }),
+      title: `依存待ち: ${m.body.slice(0, 100)}`,
+      decision: `依存taskの完了待ち (${deps.join(', ')})`,
+      detail: `blocked_by: ${details.join(' / ')} — 依存先がdoneになると自動でdispatch可能になります`,
+      options: [],
+      deadline: null,
       responsible_agent_id: m.assignee_id || m.sender_id,
     });
   }

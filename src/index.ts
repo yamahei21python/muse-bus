@@ -36,6 +36,7 @@ import {
   validateDispatchTerminationInput,
   validateMemberInput,
   validateMessageInput,
+  validateTaskDependenciesInput,
   validateTaskStatusInput,
   validateWakeLogInput,
   validateWorkerDone,
@@ -560,7 +561,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (method === 'DELETE') return pinRoute(request, env, auth, pinMatch[1], false);
   }
 
-  const msgMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})(?:\/(ack|task|assign|copied|promote|routing|routing-context|gate))?$/.exec(path);
+  const msgMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})(?:\/(ack|task|assign|copied|promote|routing|routing-context|gate|dependencies))?$/.exec(path);
   if (msgMatch) {
     const messageId = msgMatch[1];
     const action = msgMatch[2] ?? null;
@@ -583,6 +584,8 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (auth.kind !== 'owner') return fail('owner_only', 'gate operations require owner auth', 403);
       return gateOpenRoute(request, env, auth, messageId);
     }
+    if (action === 'dependencies' && method === 'POST') return taskDependenciesRoute(request, env, auth, messageId);
+    if (!action && (method === 'PATCH' || method === 'PUT')) return taskDependenciesRoute(request, env, auth, messageId);
     if (!action && method === 'DELETE') return deleteRoute(env, auth, messageId);
   }
 
@@ -2014,11 +2017,7 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
   if (input.type === 'approval_request') approvalStatus = 'pending';
   let askStatus: string | null = null;
   if (input.type === 'ask') askStatus = 'pending';
-  const initialDispatchId = input.type === 'task' ? db.newId('dsp') : null;
-  if (initialDispatchId) {
-    meta.dispatch_id = initialDispatchId;
-    meta.dispatch_status = 'active';
-  }
+  let initialDispatchId = input.type === 'task' ? db.newId('dsp') : null;
 
   if (input.type === 'artifact' && input.artifact_ref) {
     const art = await db.findArtifact(env.DB, input.channel_id, input.artifact_ref.name, input.artifact_ref.version);
@@ -2081,6 +2080,22 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
   const now = db.nowIso();
   const nowMs = Date.now();
   const bodyText = input.type === 'decision' ? input.body.trim() : input.body;
+
+  // Phase P1 task DAG: validate blocked_by (existence/type/cycle) and decide
+  // whether the successor starts Waiting (no dispatch / no wake).
+  let taskBlocked = false;
+  let blockedByJson = '[]';
+  if (input.type === 'task') {
+    const dependency = await validateTaskBlockers(env, input.blocked_by, id);
+    if (!dependency.ok) return dependency.response;
+    taskBlocked = dependency.blocked;
+    blockedByJson = JSON.stringify(input.blocked_by);
+    if (taskBlocked) initialDispatchId = null;
+  }
+  if (initialDispatchId) {
+    meta.dispatch_id = initialDispatchId;
+    meta.dispatch_status = 'active';
+  }
   // Phase D live routing is computed before insert (bounded Gemini timeout;
   // failures become broadcast) so the first signal poll already knows the target.
   const routing = await resolveMessageRouting(env, {
@@ -2102,13 +2117,15 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     thread_id: threadRoot,
     body: bodyText,
     assignee_id: input.assignee_id,
-    task_status: input.task_status,
+    task_status: input.type === 'task' && taskBlocked ? 'todo' : input.task_status,
     approval_status: approvalStatus,
     ask_status: askStatus,
     reply_policy: input.reply_policy,
     routing_mode: routing.routing_mode,
     routing_target: routing.routing_target,
     routing_escalate_at: routing.routing_escalate_at,
+    blocked_by: blockedByJson,
+    blocked: taskBlocked ? 1 : 0,
     idempotency_key: input.idempotency_key,
     meta: JSON.stringify(meta),
     created_at: now,
@@ -2197,10 +2214,22 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     env.DB,
     auth.actor,
     'message.create',
-    { id: result.row.id, type: input.type, channel_id: result.row.channel_id, seq: result.row.seq },
+    {
+      id: result.row.id,
+      type: input.type,
+      channel_id: result.row.channel_id,
+      seq: result.row.seq,
+      ...(input.type === 'task' && input.blocked_by.length > 0
+        ? { blocked_by: input.blocked_by, blocked: taskBlocked }
+        : {}),
+    },
     now,
   );
-  await db.bumpChannelAudience(env.DB, channel, auth.actor, now);
+  // A dependency-blocked task must not wake/dispatch agents yet; the
+  // version bump happens when its blockers become done and it unblocks.
+  if (!taskBlocked) {
+    await db.bumpChannelAudience(env.DB, channel, auth.actor, now);
+  }
   const message = db.serializeMessage(result.row, []);
   await publish(env, result.row.channel_id, { kind: 'message', message });
   if (
@@ -2246,6 +2275,183 @@ async function clearGatesOnOwnerDecision(
     }
   }
   return cleared;
+}
+
+// Phase P1: task dependency validation + automatic unblock.
+async function validateTaskBlockers(
+  env: Env,
+  blockerIds: string[],
+  selfId: string | null,
+): Promise<{ ok: true; blocked: boolean } | { ok: false; response: Response }> {
+  if (blockerIds.length === 0) return { ok: true, blocked: false };
+  if (selfId && blockerIds.includes(selfId)) {
+    return {
+      ok: false,
+      response: fail('dependency_cycle', 'blocked_by cannot depend on the task itself', 400),
+    };
+  }
+  const rows = await db.getMessagesByIds(env.DB, blockerIds);
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  for (const id of blockerIds) {
+    const row = byId.get(id);
+    if (!row || row.deleted_at || row.superseded_by) {
+      return {
+        ok: false,
+        response: fail('dependency_not_found', `blocked_by task not found: ${id}`, 400),
+      };
+    }
+    if (row.type !== 'task') {
+      return {
+        ok: false,
+        response: fail('dependency_not_task', `blocked_by must reference a task: ${id}`, 400),
+      };
+    }
+  }
+  if (selfId && (await db.hasDependencyPath(env.DB, blockerIds, selfId))) {
+    return {
+      ok: false,
+      response: fail('dependency_cycle', 'blocked_by would create a circular dependency', 400),
+    };
+  }
+  return { ok: true, blocked: rows.some((r) => r.task_status !== 'done') };
+}
+
+async function bumpTaskDependentsAudience(env: Env, channelId: string, now: string): Promise<void> {
+  const channel = await db.getChannel(env.DB, channelId);
+  if (!channel) return;
+  const audience = await db.channelAudience(env.DB, channel);
+  await db.bumpAgentVersions(env.DB, audience, now);
+}
+
+async function unblockTaskNow(
+  env: Env,
+  task: MessageRow,
+  actor: string,
+  now: string,
+): Promise<string> {
+  const active = await db.getActiveDispatch(env.DB, task.id);
+  const dispatchId = active?.dispatch_id ?? db.newId('dsp');
+  const meta = db.parseMeta(task.meta);
+  meta.dispatch_id = dispatchId;
+  meta.dispatch_status = 'active';
+  await db.updateTaskDependenciesRow(env.DB, {
+    id: task.id,
+    blockedBy: task.blocked_by ?? '[]',
+    blocked: false,
+  });
+  await db.updateTaskStatus(env.DB, task.id, 'todo');
+  await db.updateMessageMeta(env.DB, task.id, meta);
+  if (!active) {
+    await db.insertInitialDispatch(env.DB, {
+      dispatchId,
+      messageId: task.id,
+      agentId: task.assignee_id || task.sender_id,
+      now,
+    });
+  }
+  await db.audit(env.DB, actor, 'task.unblocked', {
+    id: task.id,
+    dispatch_id: dispatchId,
+    blocked_by: db.parseBlockedBy(task.blocked_by),
+  }, now);
+  await bumpTaskDependentsAudience(env, task.channel_id, now);
+  await publishMessageUpdate(env, task.id);
+  return task.id;
+}
+
+// When a task reaches done, unblock direct dependents whose every blocker is
+// now done. Transitive chains unblock step by step as each intermediate task
+// completes. On-demand only (task completion), never called from poll/signal.
+async function releaseDependents(
+  env: Env,
+  blockerId: string,
+  actor: string,
+  now: string,
+): Promise<string[]> {
+  const blocked = await db.listBlockedTasks(env.DB);
+  const direct = blocked.filter((t) => db.parseBlockedBy(t.blocked_by).includes(blockerId));
+  if (direct.length === 0) return [];
+  const depIds = [...new Set(direct.flatMap((t) => db.parseBlockedBy(t.blocked_by)))];
+  const depRows = await db.getMessagesByIds(env.DB, depIds);
+  const depById = new Map(depRows.map((r) => [r.id, r]));
+  const unblocked: string[] = [];
+  for (const task of direct) {
+    const deps = db.parseBlockedBy(task.blocked_by);
+    const satisfied = deps.length > 0 && deps.every((id) => {
+      const dep = depById.get(id);
+      return !!dep && !dep.deleted_at && dep.task_status === 'done';
+    });
+    if (!satisfied) continue;
+    await unblockTaskNow(env, task, actor, now);
+    unblocked.push(task.id);
+  }
+  return unblocked;
+}
+
+async function taskDependenciesRoute(
+  request: Request,
+  env: Env,
+  auth: Auth,
+  messageId: string,
+): Promise<Response> {
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  if (msg.type !== 'task') return fail('not_a_task', 'only task messages have dependencies', 400);
+  const denied = await messageWriteGate(env, auth, msg.channel_id);
+  if (denied) return denied;
+  if (
+    auth.kind !== 'owner' &&
+    auth.actor !== msg.sender_id &&
+    auth.actor !== msg.assignee_id
+  ) {
+    return fail('task_dependency_forbidden', 'only the owner, sender, or assignee can change task dependencies', 403);
+  }
+  if (msg.task_status === 'done') return fail('task_already_done', 'cannot change dependencies of a completed task', 409);
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const validated = validateTaskDependenciesInput(body);
+  if (!validated.ok) {
+    return fail('validation_failed', 'invalid task dependencies', 400, { errors: validated.errors });
+  }
+  const blockers = validated.value.blocked_by;
+  const check = await validateTaskBlockers(env, blockers, messageId);
+  if (!check.ok) return check.response;
+  const now = db.nowIso();
+  const prevBlocked = !!msg.blocked;
+  const blocked = check.blocked;
+  const blockedByJson = JSON.stringify(blockers);
+  const meta = db.parseMeta(msg.meta);
+
+  if (blocked) {
+    if (!prevBlocked) {
+      await db.suspendActiveDispatches(env.DB, messageId, now);
+      delete meta.dispatch_id;
+      delete meta.dispatch_status;
+      await db.updateMessageMeta(env.DB, messageId, meta);
+    }
+    await db.updateTaskDependenciesRow(env.DB, { id: messageId, blockedBy: blockedByJson, blocked: true });
+    if (msg.task_status !== 'todo') await db.updateTaskStatus(env.DB, messageId, 'todo');
+  } else {
+    await db.updateTaskDependenciesRow(env.DB, { id: messageId, blockedBy: blockedByJson, blocked: false });
+    if (prevBlocked) {
+      const freshTask = await db.getMessage(env.DB, messageId);
+      if (freshTask) await unblockTaskNow(env, freshTask, auth.actor, now);
+    }
+  }
+
+  await db.audit(env.DB, auth.actor, 'task.dependencies', {
+    id: messageId,
+    blocked_by: blockers,
+    blocked,
+    previous_blocked: prevBlocked,
+  }, now);
+  await bumpTaskDependentsAudience(env, msg.channel_id, now);
+  await publishMessageUpdate(env, messageId);
+  return json({
+    ok: true,
+    blocked,
+    message: await loadSerializedMessage(env, messageId),
+  });
 }
 
 // Phase E: minimal task gate. Only the owner can place a gate; clearing is
@@ -2297,6 +2503,9 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
   }
   if (msg.type === 'task' && msg.gate_status === 'open' && validated.value.state === 'working') {
     return fail('gate_open', 'task is blocked by an open gate until the owner records a decision', 409);
+  }
+  if (msg.type === 'task' && msg.blocked && validated.value.state === 'working') {
+    return fail('blocked_by_dependency', 'task is Waiting for prerequisite tasks (blocked_by) to be done', 409);
   }
   if (db.isAskRow(msg) && msg.assignee_id === 'owner') {
     return fail('ask_owner_only', 'asks are answered by the owner', 403);
@@ -2556,6 +2765,9 @@ async function taskRoute(request: Request, env: Env, auth: Auth, messageId: stri
   if (msg.gate_status === 'open' && (validated.value === 'doing' || validated.value === 'done')) {
     return fail('gate_open', 'task is blocked by an open gate until the owner records a decision', 409);
   }
+  if (msg.blocked && (validated.value === 'doing' || validated.value === 'done')) {
+    return fail('blocked_by_dependency', 'task is Waiting for prerequisite tasks (blocked_by) to be done', 409);
+  }
 
   const now = db.nowIso();
 
@@ -2661,6 +2873,7 @@ async function taskRoute(request: Request, env: Env, auth: Auth, messageId: stri
     if (!settled) {
       return fail('stale_dispatch', 'dispatch_id became stale; task state unchanged', 409);
     }
+    const unblockedIds = await releaseDependents(env, messageId, auth.actor, now);
     if (msg.sender_id !== auth.actor) {
       await db.addAgentEvent(env.DB, msg.sender_id, messageId, 'task', now, 'high');
     }
@@ -2685,6 +2898,7 @@ async function taskRoute(request: Request, env: Env, auth: Auth, messageId: stri
       {
         ok: true,
         message: await loadSerializedMessage(env, messageId),
+        unblocked: unblockedIds,
         deduplicated: false,
         warnings: compatWarning ? [compatWarning] : [],
       },
@@ -2745,6 +2959,16 @@ async function assignRoute(request: Request, env: Env, auth: Auth, messageId: st
   if (msg.task_status === 'done') return fail('task_already_done', 'cannot reassign a completed task', 409);
   const now = db.nowIso();
   const previous = msg.assignee_id;
+  if (msg.blocked) {
+    // Stay Waiting: update assignee without rotating/creating a dispatch or
+    // waking agents. The dispatch is created when the dependency unblocks.
+    await db.updateTaskAssignee(env.DB, messageId, validated.value.assignee_id);
+    await db.audit(env.DB, auth.actor, 'message.assign', {
+      id: messageId, from: previous, to: validated.value.assignee_id, blocked: true,
+    }, now);
+    await publishMessageUpdate(env, messageId);
+    return json({ ok: true, message: await loadSerializedMessage(env, messageId), dispatch_id: null });
+  }
   const newDispatchId = db.newId('dsp');
   await db.rotateDispatch(env.DB, {
     messageId,
@@ -2783,6 +3007,9 @@ async function dispatchRotateRoute(request: Request, env: Env, auth: Auth, messa
   }
   if (msg.gate_status === 'open') {
     return fail('gate_open', 'task is blocked by an open gate until the owner records a decision', 409);
+  }
+  if (msg.blocked) {
+    return fail('blocked_by_dependency', 'task is Waiting for prerequisite tasks (blocked_by) to be done', 409);
   }
   const body = await readJson(request);
   if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
@@ -3057,6 +3284,14 @@ async function resolveNeedsItem(
   }
   if (msg.type === 'approval_request' || db.isAskRow(msg)) {
     return { ok: false, error: 'invalid_item_key', message: 'approval/ask are resolved via their decision/answer endpoints', status: 400 };
+  }
+  if (kindRaw === 'waiting' && msg.type === 'task' && msg.blocked) {
+    return {
+      ok: false,
+      error: 'task_dependency',
+      message: 'task dependency Waiting clears only when prerequisite tasks (blocked_by) are done',
+      status: 400,
+    };
   }
   let agentId: string | null = msg.assignee_id && msg.assignee_id !== 'owner' ? msg.assignee_id : null;
   if (kindRaw === 'ack_cant' && parts[2]) agentId = parts[2];

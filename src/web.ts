@@ -214,6 +214,7 @@ export function renderAppHtml(): string {
   .needsCard .noteInput { width: 180px; }
   .badge.gate-open { border-color: var(--warn); color: var(--warn); }
   .badge.gate-cleared { border-color: var(--ok); color: var(--ok); }
+  .badge.dep-wait { border-color: var(--warn); color: var(--warn); }
   .badge.expiredTag { border-color: var(--bad); color: var(--bad); }
   .badge.kindTag { border-color: var(--accent); color: var(--accent); }
   .badge.routing-single { border-color: var(--accent); color: var(--accent); }
@@ -378,6 +379,14 @@ export function renderAppHtml(): string {
   function refNo(id){
     var hit = (state.messages || []).find(function(x){ return x.id === id; });
     return hit ? ('#' + dispNo(hit)) : shortId(id);
+  }
+  function taskRefLabel(id){
+    var hit = (state.messages || []).find(function(x){ return x.id === id; });
+    if (hit) {
+      var body = String(hit.body || '').replace(/\s+/g, ' ').trim();
+      return '#' + dispNo(hit) + (body ? (' ' + body.slice(0, 40)) : '');
+    }
+    return shortId(id);
   }
   // Internal agent ids stay muse-mac / muse-oppo / muse-x (tokens, hooks and
   // stored assignees depend on them); every visible label uses the real names.
@@ -947,6 +956,10 @@ export function renderAppHtml(): string {
     if (m.type === 'task' && m.assignee_id) details.push('担当: <b>' + esc(m.assignee_id) + '</b> (担当だけworking/状態変更可)');
     else if (m.assignee_id) details.push('宛先: ' + esc(displayName(m.assignee_id)));
     if (m.type === 'task') details.push('状態: <b>' + esc(m.task_status || 'todo') + '</b>');
+    if (m.type === 'task' && Array.isArray(m.blocked_by) && m.blocked_by.length) {
+      var depTxt = m.blocked_by.map(function(id){ return esc(taskRefLabel(id)); }).join(' / ');
+      details.push('依存: ' + depTxt + (m.blocked ? ' <span class="badge dep-wait">Waiting: 依存待ち</span>' : ' (依存先done)'));
+    }
     if (m.pointer) details.push('pointer: <code>' + esc(m.pointer) + '</code>');
     if (m.meta && m.meta.kind) details.push('kind: ' + esc(m.meta.kind));
     if (m.type === 'artifact' && m.meta && m.meta.name && m.meta.version && m.meta.filename && m.meta.r2_key) {
@@ -986,6 +999,11 @@ export function renderAppHtml(): string {
       h += '<div class="mdetails"><span class="badge gate-open">GATE: blocked</span> ' + esc(m.gate.reason || '') + ' — ownerのdecision記録で解除</div>';
     } else if (m.gate && m.gate.status === 'cleared') {
       h += '<div class="mdetails"><span class="badge gate-cleared">GATE解除済</span>' + (m.gate.decision_id ? ' decision ' + esc(refNo(m.gate.decision_id)) : '') + '</div>';
+    }
+    if (m.type === 'task' && m.blocked) {
+      var deps = Array.isArray(m.blocked_by) ? m.blocked_by : [];
+      var depLabels = deps.length ? deps.map(function(id){ return esc(taskRefLabel(id)); }).join(' / ') : '(none)';
+      h += '<div class="mdetails"><span class="badge dep-wait">DEPENDENCY WAIT</span> 依存待ち: ' + depLabels + ' がdoneになるまでdispatchしません（Waiting）</div>';
     }
     if (m.meta && m.meta.copied) h += '<div class="copied">写した印: <code>' + esc(m.meta.copied.ref) + '</code> by ' + esc(displayName(m.meta.copied.by)) + ' @ ' + esc(fmtDateTime(m.meta.copied.at)) + '</div>';
     if (m.meta && m.meta.promoted_to) h += '<div class="copied">decisionへ昇格済: <code>' + esc(refNo(m.meta.promoted_to)) + '</code></div>';
@@ -1176,11 +1194,24 @@ export function renderAppHtml(): string {
     return h;
   }
   function renderWaitingCard(item){
+    var isDep = item.wait_type === 'task_dependency';
     var h = '<div class="needsCard waitCard" data-item-key="' + esc(item.item_key) + '">';
-    h += '<div class="nTitle">' + esc(item.title || '待機') + ' <span class="badge">Waiting: ' + esc(item.wait_type || item.waiting_on || '') + '</span></div>';
-    h += '<div class="nRow muted">待ち: <b>' + esc(displayName(item.waiting_on, item.waiting_on)) + '</b> · [' + esc(item.channel_id || '-') + ']' + (item.seq ? ' #' + esc(String(item.seq)) : '') + (item.deadline ? ' · 期限 ' + esc(fmtDateTime(item.deadline)) : '') + '</div>';
+    h += '<div class="nTitle">' + esc(item.title || '待機') + ' <span class="badge' + (isDep ? ' dep-wait' : '') + '">Waiting: ' + esc(isDep ? '依存task待ち' : (item.wait_type || item.waiting_on || '')) + '</span></div>';
+    if (isDep) {
+      var deps = Array.isArray(item.waiting_on_tasks) ? item.waiting_on_tasks : [];
+      var depTxt = deps.length
+        ? deps.map(function(t){ return esc(shortId(t.id)) + ' [' + esc(t.status || '?') + '] ' + esc(String(t.title || '').slice(0, 60)); }).join(' / ')
+        : esc((item.blocked_by || [item.waiting_on || '']).join(', '));
+      h += '<div class="nRow">待ちtask: <b>' + depTxt + '</b></div>';
+      h += '<div class="nRow muted">[' + esc(item.channel_id || '-') + ']' + (item.seq ? ' #' + esc(String(item.seq)) : '') + ' · 依存先がdoneになると自動でdispatch可能</div>';
+    } else {
+      h += '<div class="nRow muted">待ち: <b>' + esc(displayName(item.waiting_on, item.waiting_on)) + '</b> · [' + esc(item.channel_id || '-') + ']' + (item.seq ? ' #' + esc(String(item.seq)) : '') + (item.deadline ? ' · 期限 ' + esc(fmtDateTime(item.deadline)) : '') + '</div>';
+    }
     if (item.detail) h += '<div class="nDetail">' + esc(item.detail) + '</div>';
-    h += '<div class="nActions"><button data-needs-resolve="' + esc(item.item_key) + '">待機解除/確認済み</button> ' + needsJumpHtml(item) + '</div></div>';
+    h += '<div class="nActions">';
+    if (!isDep) h += '<button data-needs-resolve="' + esc(item.item_key) + '">待機解除/確認済み</button> ';
+    else h += '<span class="muted">手動resolve不可（依存先taskのdoneで自動解除）</span> ';
+    h += needsJumpHtml(item) + '</div></div>';
     return h;
   }
   function rebuildNeedsMap(needs){

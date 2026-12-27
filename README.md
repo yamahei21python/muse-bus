@@ -251,6 +251,19 @@ P0 管制塔の上に、実運用で必要な契約・claim・起床制御・CLI
 - migration: `0014_idea_auto_ok_judge.sql`（`ideas` に判定ログ列を追加のみ）。schema.sql同期。poll/signal経路の追加クエリなし（判定はowner on-demandのみ）。
 - テスト: `test/idea-auto-ok-judge.test.ts`（純粋判定/プロンプトのマスク/Geminiクライアント/APIのOK・NG・低confidence・失敗・事前ガード・agent 403・安全弁・UIマーカー）。
 
+## Phase P1: Task DAG（blocked_by 依存・Waiting）
+
+- task作成時に `blocked_by: ["<task message id>", ...]` を指定可能（最大50、重複は正規化）。`meta.blocked_by` も互換で受け付けるが正本は top-level / `messages.blocked_by`。依存先は実在する未削除・未supersededのtaskのみ（存在しない/非taskは400 `dependency_not_found` / `dependency_not_task`）。
+- 依存先が未doneの間は後続taskを **Waiting** に置く: `blocked=1` で active dispatch を作らず、`/api/signal` の unread / required_acks / pending_tasks / items から除外（poll/signalのクエリ数は不変、条件追加のみ）。`/api/working`・アイデア自動着手の pending/required 集計も blocked を除外。`bumpChannelAudience` も blocked 作成時は行わない。
+- 循環依存は作成/更新時に再帰CTEで検出して拒否（400 `dependency_cycle`、自己依存含む）。依存関係の更新は `PATCH /api/messages/:id` または `POST /api/messages/:id/dependencies` `{blocked_by:[...]}`（owner / task送信者 / 担当）。完了済みtaskは変更不可（409 `task_already_done`）。
+- 実行ガード: blocked taskの working ack / task doing・done / dispatch rotate は 409 `blocked_by_dependency`（gateの `gate_open` とは別概念・別エラー）。gateは従来どおりNeeds you、依存待ちはWaitingに分離。
+- 自動unblock: 依存先taskが `worker_done`（legacy done含む）で done になると、直接依存するblocked taskの全blocked_byがdoneか確認し、満たしたものを自動で `blocked=0`・task_status=todo・active dispatch新規作成・agent version bump・message_update publish（`task.unblocked` audit）。依存が既にdoneのtaskを新規作成した場合は最初からdispatch可能。完了応答に `unblocked: [ids]`。
+- 一覧/取得のtask messageは `blocked_by`（ID配列）と `blocked`（boolean）を返す。`GET /api/needs-you` の `waiting` に `wait_type:'task_dependency'`、`blocked_by`、`waiting_on_tasks:[{id,title,status}]`、detail（blocker ID/status/title）を返す。手動 `/api/needs/resolve` では解除不可（400 `task_dependency`）。
+- Web UI: taskカードに依存先と `DEPENDENCY WAIT`（Waiting理由: どのtask待ちか）を表示。Waitingペインは「依存task待ち」カードとして待ちtask ID/status/titleを表示し、手動resolveボタンは出さない。
+- migration: `0015_task_dag.sql`（`messages.blocked_by` JSON / `messages.blocked` flag / partial index追加のみ）。schema.sql同期。`preflight` で未適用を検出。
+- D1行読み取り概算: poll/signalは**追加クエリ0**（既存クエリに `blocked=0` 条件を追加、行数は同数以下）。通常のmessages一覧/取得は既存 `SELECT *` に列が増えるだけで行数不変。status snapshotはblocked taskがある時だけblocker詳細の追加クエリ1回（blocker数行、15秒cache内で共有）。task作成/依存更新はblocker検証で blocker件数行+循環到達行、完了時のunblockはblocked task（partial index `idx_messages_blocked`）と依存先行のみ（いずれもon-demand）。
+- テスト: `test/task-dag.test.ts`（Waiting/no-wake/no-dispatch・解除・複数依存・既done作成・循環/自己/欠損/非task拒否・権限・gate分離・UIマーカー）。
+
 ## Phase D: ルーティング実運用＋agent向け状態API
 
 ### ルーティング（live）
