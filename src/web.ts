@@ -354,7 +354,7 @@ export function renderAppHtml(): string {
 </div>
 <script>
 (function(){
-  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false, loadGen: 0, ideasView: false, ideas: [], needsView: false, needs: { needs: [], waiting: [], counts: {}, by_kind: {} }, needsByMessage: {}, needsSig: '', needsOnly: false, channelStates: {}, push: {} };
+  var state = { channels: [], agents: [], current: '', messages: [], lastSeq: 0, threadRoot: null, ws: null, paused: false, status: null, pending: [], cursors: {}, readSig: '', sending: false, loadGen: 0, ideasView: false, ideas: [], needsView: false, needs: { needs: [], waiting: [], counts: {}, by_kind: {} }, needsByMessage: {}, needsSig: '', needsOnly: false, channelStates: {}, push: {}, statusVersion: null, lastStatusFetch: 0, statusPolling: false, timersStarted: false };
   function $(id){ return document.getElementById(id); }
   function esc(s){
     return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, function(c){
@@ -494,9 +494,14 @@ export function renderAppHtml(): string {
   async function boot(){
     // Start polling before the first channel load: if that load fails, the
     // safety poll must still be running to recover the feed instead of
-    // leaving a permanently blank pane.
-    setInterval(refreshStatus, 5000);
-    setInterval(safetyPoll, 10000);
+    // leaving a permanently blank pane. Stage 1 is the cheap version check;
+    // /api/status only runs on version change or the 60s safety interval.
+    if (!state.timersStarted) {
+      state.timersStarted = true;
+      setInterval(statusVersionPoll, 5000);
+      setInterval(safetyPoll, 10000);
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
     var ch = await api('/api/channels');
     state.channels = ch.channels || [];
     renderChannels();
@@ -791,18 +796,20 @@ export function renderAppHtml(): string {
     if (near) scrollBottom();
   }
   async function safetyPoll(){
+    if (document.hidden) return;
     if (!state.current || !state.status) return;
     var gen = state.loadGen;
     var ch = state.current;
     var root = state.threadRoot;
     try {
       if (root) {
-        var t = await api('/api/messages?thread=' + encodeURIComponent(root));
+        // Thread safety poll is incremental (after_seq) instead of refetching
+        // the whole thread; live updates also arrive via WebSocket push.
+        var after = state.lastSeq || 0;
+        var t = await api('/api/messages?thread=' + encodeURIComponent(root) + (after ? '&after_seq=' + after : ''));
         if (gen !== state.loadGen || ch !== state.current || root !== state.threadRoot) return;
-        state.messages = [];
-        state.lastSeq = 0;
-        (t.messages || []).forEach(upsertState);
-        renderFeed();
+        var tms = t.messages || [];
+        if (tms.length) { tms.forEach(upsertState); renderFeed(); }
       } else if (!state.messages.length) {
         // Feed never loaded (first load failed): reload the tail.
         await loadTail(ch);
@@ -1351,10 +1358,33 @@ export function renderAppHtml(): string {
     } catch (e) { window.alert(e.message); }
   };
 
-  async function refreshStatus(){
+  var STATUS_MAX_INTERVAL_MS = 60000;
+  async function statusVersionPoll(){
+    if (document.hidden || state.statusPolling) return;
+    state.statusPolling = true;
+    try {
+      var v = await api('/api/status/version');
+      var now = Date.now();
+      if (state.statusVersion === null || v.version !== state.statusVersion ||
+          !state.lastStatusFetch || (now - state.lastStatusFetch) >= STATUS_MAX_INTERVAL_MS) {
+        await refreshStatus(v.version);
+      }
+    } catch (e) {
+    } finally {
+      state.statusPolling = false;
+    }
+  }
+  function onVisibilityChange(){
+    if (document.hidden) return;
+    refreshStatus();
+    safetyPoll();
+  }
+  async function refreshStatus(versionHint){
     try {
       var st = await api('/api/status');
       state.status = st;
+      state.lastStatusFetch = Date.now();
+      state.statusVersion = (st.bus_version !== undefined && st.bus_version !== null) ? st.bus_version : (versionHint !== undefined ? versionHint : state.statusVersion);
       var cursors = {};
       (st.cursors || []).forEach(function(c){
         if (!cursors[c.agent_id]) cursors[c.agent_id] = {};

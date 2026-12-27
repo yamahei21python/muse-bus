@@ -633,6 +633,16 @@ export async function listMessages(db: D1Database, opts: ListMessagesOpts): Prom
   const limit = Math.max(1, Math.min(200, opts.limit));
 
   if (opts.threadRoot) {
+    if (opts.afterSeq !== undefined && opts.afterSeq > 0) {
+      // Incremental thread safety poll: only replies newer than the last seq.
+      const res = await db
+        .prepare(
+          'SELECT m.*, rd.fallback_reason AS routing_fallback_reason FROM messages m LEFT JOIN routing_decisions rd ON rd.message_id = m.id WHERE m.thread_id = ? AND m.seq > ? AND m.deleted_at IS NULL ORDER BY m.seq ASC LIMIT ?',
+        )
+        .bind(opts.threadRoot, opts.afterSeq, limit)
+        .all<MessageRow>();
+      return res.results;
+    }
     const res = await db
       .prepare(
         'SELECT m.*, rd.fallback_reason AS routing_fallback_reason FROM messages m LEFT JOIN routing_decisions rd ON rd.message_id = m.id WHERE (m.id = ? OR m.thread_id = ?) AND m.deleted_at IS NULL ORDER BY m.seq ASC LIMIT ?',
@@ -1287,6 +1297,7 @@ export interface SignalSnapshot {
   updates: number;
   wake_updates: number;
   update_items: Array<{ seq: number; message_id: string; reason: string; importance: string; message_seq: number | null }>;
+  next_escalation_at: string | null;
 }
 
 export async function getSignalSnapshot(
@@ -1350,6 +1361,7 @@ export async function getSignalSnapshot(
   const itemRows: Array<Record<string, unknown>> = [];
   const routingEnabled = opts.routingEnabled ?? true;
   const routingNowMs = opts.nowMs ?? Date.now();
+  let nextEscalationMs: number | null = null;
   if (unreadChannels.length > 0) {
     for (const r of unreadChannels) {
       const res = await db
@@ -1380,6 +1392,15 @@ export async function getSignalSnapshot(
             routingEnabled,
           )
         ) {
+          // Non-target agent waiting on a routed message: remember the next
+          // escalation deadline so the hook can re-fetch signal at that time
+          // even though the version row does not change with wall clock.
+          if (row.routing_mode === 'single' && typeof row.routing_escalate_at === 'string') {
+            const t = Date.parse(row.routing_escalate_at);
+            if (Number.isFinite(t) && t > routingNowMs && (nextEscalationMs === null || t < nextEscalationMs)) {
+              nextEscalationMs = t;
+            }
+          }
           continue;
         }
         const { routing_mode: _rm, routing_target: _rt, routing_escalate_at: _re, ...clean } = row;
@@ -1442,6 +1463,7 @@ export async function getSignalSnapshot(
       importance: r.importance || 'normal',
       message_seq: r.message_seq === null || r.message_seq === undefined ? null : Number(r.message_seq),
     })),
+    next_escalation_at: nextEscalationMs === null ? null : new Date(nextEscalationMs).toISOString(),
   };
 }
 
@@ -1977,7 +1999,72 @@ export interface ControlTowerSnapshot {
   counts: { needs: number; waiting: number; by_kind: Record<string, number> };
 }
 
+export async function getBusVersion(db: D1Database): Promise<number> {
+  const row = await db.prepare('SELECT version FROM bus_version WHERE id = 1').first<{ version: number }>();
+  return Number(row?.version ?? 0);
+}
+
+export async function bumpBusVersion(db: D1Database, now: string): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO bus_version (id, version, updated_at) VALUES (1, 1, ?)
+       ON CONFLICT(id) DO UPDATE SET version = version + 1, updated_at = excluded.updated_at`,
+    )
+    .bind(now)
+    .run();
+}
+
+// Short-lived in-isolate snapshot cache. Multiple owner tabs/devices, cron
+// scans and post-triggered notifications share one control-tower build.
+// Freshness upper bound: TTL (default 15s) per isolate; writes invalidate the
+// local isolate immediately and cross-isolate staleness is still <= TTL.
+const SNAPSHOT_CACHE_DEFAULT_MS = 15_000;
+let snapshotCacheTtlMs =
+  typeof (globalThis as { process?: { env?: Record<string, string | undefined> } }).process !== 'undefined' &&
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.VITEST
+    ? 0
+    : SNAPSHOT_CACHE_DEFAULT_MS;
+let snapshotCache: { snapshot: ControlTowerSnapshot; version: number; expiresAt: number } | null = null;
+
+export function configureControlTowerCache(raw?: string | null): void {
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const n = Number(raw);
+    snapshotCacheTtlMs = Number.isFinite(n)
+      ? Math.max(0, Math.min(60_000, Math.round(n)))
+      : SNAPSHOT_CACHE_DEFAULT_MS;
+  } else {
+    const isVitest =
+      typeof (globalThis as { process?: { env?: Record<string, string | undefined> } }).process !== 'undefined' &&
+      !!(globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.VITEST;
+    snapshotCacheTtlMs = isVitest ? 0 : SNAPSHOT_CACHE_DEFAULT_MS;
+  }
+  if (snapshotCacheTtlMs <= 0) snapshotCache = null;
+}
+
+export function invalidateControlTowerCache(): void {
+  snapshotCache = null;
+}
+
 export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Promise<ControlTowerSnapshot> {
+  const wallMs = Date.now();
+  // Bus version row = 1 read; a write from another isolate invalidates by version mismatch.
+  const liveVersion = await getBusVersion(db);
+  if (
+    snapshotCacheTtlMs > 0 &&
+    snapshotCache &&
+    wallMs < snapshotCache.expiresAt &&
+    snapshotCache.version === liveVersion
+  ) {
+    return snapshotCache.snapshot;
+  }
+  const snapshot = await buildControlTowerSnapshot(db, nowMs);
+  if (snapshotCacheTtlMs > 0) {
+    snapshotCache = { snapshot, version: liveVersion, expiresAt: wallMs + snapshotCacheTtlMs };
+  }
+  return snapshot;
+}
+
+async function buildControlTowerSnapshot(db: D1Database, nowMs: number): Promise<ControlTowerSnapshot> {
   const now = new Date(nowMs).toISOString();
   const resolutions = await listResolutionKeys(db);
   const agentResolutions = await listAgentResolutionKeys(db);
@@ -1989,29 +2076,64 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
   const ownerCursor = new Map(ownerCursorRes.results.map((r) => [r.channel_id, Number(r.last_seq ?? 0)]));
 
   // Active (non-archived) channels only: archived rooms are read-only history
-  // and must not keep Needs-you / channel-state items alive.
-  const candidates = await db
+  // and must not keep Needs-you / channel-state items alive. Split into four
+  // partial-indexed queries so no query ever scans the whole messages table.
+  const approvalRows = await db
     .prepare(
       `SELECT m.* FROM messages m
        JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
-       WHERE m.deleted_at IS NULL AND m.superseded_by IS NULL
-         AND (m.type = 'approval_request' OR m.ask_status IS NOT NULL
-              OR (m.type = 'discuss' AND m.assignee_id = 'owner' AND m.ask_status IS NULL)
-              OR m.gate_status = 'open')
-       ORDER BY m.seq ASC LIMIT 500`,
+       WHERE m.type = 'approval_request' AND m.approval_status = 'pending'
+         AND m.deleted_at IS NULL AND m.superseded_by IS NULL
+       ORDER BY m.seq DESC LIMIT 200`,
     )
     .all<MessageRow>();
-
-  const ownerReplies = await db
+  const askRows = await db
     .prepare(
-      `SELECT COALESCE(m.thread_id, m.id) AS root, MAX(m.seq) AS max_seq
-       FROM messages m
+      `SELECT m.* FROM messages m
        JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
-       WHERE m.sender_id = 'owner' AND m.deleted_at IS NULL
-       GROUP BY COALESCE(m.thread_id, m.id)`,
+       WHERE m.ask_status = 'pending' AND m.deleted_at IS NULL AND m.superseded_by IS NULL
+       ORDER BY m.seq DESC LIMIT 200`,
     )
-    .all<{ root: string; max_seq: number }>();
-  const ownerReplyMax = new Map(ownerReplies.results.map((r) => [r.root, Number(r.max_seq ?? 0)]));
+    .all<MessageRow>();
+  const discussRows = await db
+    .prepare(
+      `SELECT m.* FROM messages m
+       JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
+       WHERE m.type = 'discuss' AND m.assignee_id = 'owner' AND m.ask_status IS NULL
+         AND m.deleted_at IS NULL AND m.superseded_by IS NULL
+       ORDER BY m.seq DESC LIMIT 200`,
+    )
+    .all<MessageRow>();
+  const gateRows = await db
+    .prepare(
+      `SELECT m.* FROM messages m
+       JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
+       WHERE m.gate_status = 'open' AND m.deleted_at IS NULL AND m.superseded_by IS NULL
+       ORDER BY m.seq DESC LIMIT 200`,
+    )
+    .all<MessageRow>();
+  const candidates = {
+    results: [...gateRows.results, ...approvalRows.results, ...askRows.results, ...discussRows.results],
+  };
+
+  // Owner replies are only needed for owner-addressed discuss roots.
+  const ownerReplyMax = new Map<string, number>();
+  const discussRoots = [...new Set(discussRows.results.map((m) => m.thread_id ?? m.id))];
+  for (const part of chunks(discussRoots, 40)) {
+    const placeholders = part.map(() => '?').join(',');
+    const ownerReplies = await db
+      .prepare(
+        `SELECT COALESCE(m.thread_id, m.id) AS root, MAX(m.seq) AS max_seq
+         FROM messages m
+         JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
+         WHERE m.sender_id = 'owner' AND m.deleted_at IS NULL
+           AND (m.id IN (${placeholders}) OR m.thread_id IN (${placeholders}))
+         GROUP BY COALESCE(m.thread_id, m.id)`,
+      )
+      .bind(...part, ...part)
+      .all<{ root: string; max_seq: number }>();
+    for (const r of ownerReplies.results) ownerReplyMax.set(r.root, Number(r.max_seq ?? 0));
+  }
 
   const cantRows = await db
     .prepare(
@@ -2065,7 +2187,9 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
       `SELECT m.* FROM messages m
        JOIN channels c ON c.id = m.channel_id AND c.archived_at IS NULL
        WHERE m.deleted_at IS NULL AND m.superseded_by IS NULL AND m.type IN ('task', 'notify', 'discuss')
-       ORDER BY m.seq DESC LIMIT 500`,
+         AND json_valid(m.meta)
+         AND (json_extract(m.meta, '$.waiting') IS NOT NULL OR json_extract(m.meta, '$.kind') = 'waiting')
+       ORDER BY m.seq DESC LIMIT 200`,
     )
     .all<MessageRow>();
 
@@ -2413,36 +2537,51 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
   });
   waiting.sort((a, b) => a.created_at.localeCompare(b.created_at));
 
-  // Channel state inputs
-  const progressRows = await db
+  // Channel state inputs (partial-index range reads, no full messages scan).
+  const doingRows = await db
     .prepare(
-      `SELECT m.channel_id, COUNT(*) AS n FROM messages m
-       WHERE m.deleted_at IS NULL AND m.type = 'task'
-         AND (m.task_status = 'doing' OR EXISTS (SELECT 1 FROM acks a WHERE a.message_id = m.id AND a.state = 'working'))
+      `SELECT channel_id, COUNT(*) AS n FROM messages
+       WHERE deleted_at IS NULL AND type = 'task' AND task_status = 'doing'
+       GROUP BY channel_id`,
+    )
+    .all<{ channel_id: string; n: number }>();
+  const workingTaskRows = await db
+    .prepare(
+      `SELECT m.channel_id, COUNT(DISTINCT m.id) AS n FROM acks a
+       JOIN messages m ON m.id = a.message_id
+       WHERE a.state = 'working' AND m.deleted_at IS NULL AND m.type = 'task'
+         AND COALESCE(m.task_status, 'todo') != 'doing'
        GROUP BY m.channel_id`,
     )
     .all<{ channel_id: string; n: number }>();
   const inProgressByChannel: Record<string, number> = {};
-  for (const r of progressRows.results) inProgressByChannel[r.channel_id] = Number(r.n ?? 0);
+  for (const r of doingRows.results) inProgressByChannel[r.channel_id] = (inProgressByChannel[r.channel_id] ?? 0) + Number(r.n ?? 0);
+  for (const r of workingTaskRows.results) inProgressByChannel[r.channel_id] = (inProgressByChannel[r.channel_id] ?? 0) + Number(r.n ?? 0);
 
+  // Only read unread rows past the owner cursor (idx_messages_channel_seq).
   const unreadRows = await db
     .prepare(
-      `SELECT m.channel_id, COUNT(*) AS n FROM messages m
-       LEFT JOIN cursors cu ON cu.agent_id = 'owner' AND cu.channel_id = m.channel_id
-       WHERE m.deleted_at IS NULL AND m.sender_id != 'owner' AND m.seq > COALESCE(cu.last_seq, 0)
-       GROUP BY m.channel_id`,
+      `SELECT c.id AS channel_id,
+         (SELECT COUNT(*) FROM messages m
+           WHERE m.channel_id = c.id AND m.seq > COALESCE(cu.last_seq, 0)
+             AND m.deleted_at IS NULL AND m.sender_id != 'owner') AS n
+       FROM channels c
+       LEFT JOIN cursors cu ON cu.agent_id = 'owner' AND cu.channel_id = c.id`,
     )
     .all<{ channel_id: string; n: number }>();
   const unreadByChannel: Record<string, number> = {};
-  for (const r of unreadRows.results) unreadByChannel[r.channel_id] = Number(r.n ?? 0);
+  for (const r of unreadRows.results) {
+    const n = Number(r.n ?? 0);
+    if (n > 0) unreadByChannel[r.channel_id] = n;
+  }
 
   const lastRows = await db
     .prepare(
-      `SELECT m.channel_id, m.type, m.task_status, m.approval_status, m.ask_status
-       FROM messages m
-       JOIN (
-         SELECT channel_id, MAX(seq) AS max_seq FROM messages WHERE deleted_at IS NULL GROUP BY channel_id
-       ) t ON t.channel_id = m.channel_id AND t.max_seq = m.seq`,
+      `SELECT c.id AS channel_id, m.type, m.task_status, m.approval_status, m.ask_status
+       FROM channels c
+       JOIN messages m ON m.seq = (
+         SELECT MAX(m2.seq) FROM messages m2 WHERE m2.channel_id = c.id AND m2.deleted_at IS NULL
+       )`,
     )
     .all<{ channel_id: string; type: string; task_status: string | null; approval_status: string | null; ask_status: string | null }>();
   const recentlyDoneByChannel: Record<string, boolean> = {};

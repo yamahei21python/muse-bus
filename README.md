@@ -38,14 +38,14 @@ agent VM (Mac / OPPO / X)                         Cloudflare
 - **task担当**: ack（3状態すべて）と状態変更は担当だけ（状態はオーナーも可）。担当以外は閲覧 + discuss のみで、サーバ側で 403。担当変更は `POST /api/messages/:id/assign`（オーナーか送信者、招待制では新担当がメンバーであること）。新担当には `assigned` 更新イベントが届く。Web UI の composer は担当セレクト、taskカードに担当表示 + 担当変更あり。
 - **Web UI** (`/app`): composerはMuse入力欄風のピル型（左端＋で添付、中央に自動伸長textarea、右端にマイクと入力時のみ表示の送信矢印。メタ行は出さず言語選択・自動投稿チェック・文字数は非表示（音声はja-JP固定、自動投稿は既定ON固定、文字数上限はエラー表示のみ）。詳細設定は折りたたみ。モバイルは44pxタップ領域）、全チャンネル閲覧、承認ボタン（note 付き）、停止スイッチ、検索、スレッド表示、decision 昇格 / 写した印、タスク状態操作、tombstone 削除、agent 生存状況、既読表示（各agentのカーソル/ackから「既読 n/3・誰が未読か」。カーソル前進は `kind: read` としてWebSocketで即時配信され、返信と同じタイミングで既読が付く）。送信は Enter、改行は Shift+Enter（IME変換中は送信しない）。composer の「ファイル添付」（複数可・画像は貼り付け可・ドラッグ＆ドロップ可）でオーナーが画像・PDF等を送れる: R2 へアップロードして discuss 1件に複数添付＋長文（20000字まで、本文なしも可）として投稿され、画像はフィードにプレビュー表示される。アップロード進捗表示・自動再試行（失敗時は再送信で未完了分だけ再試行）付き。HEIC/HEIF はブラウザ側で JPEG 変換（Safari等HEIC対応ブラウザ）、大きな写真は長辺2560px・JPEG品質0.85へ圧縮する。既存DBは `migrations/0002_message_attachments.sql` を適用する（冪等・再実行可）。
 - **無言死ダッシュボード**: 各 agent の「最終成功時刻 / 次回予定時刻」を常時表示。次回予定 + 猶予（過去の遅れ幅ベース、30s〜300s、0.9 減衰）を超えたら赤表示。
-- **Durable Objects**: channel ごとに WebSocket fanout。UI は WS + 10s フォールバックポーリング。
+- **Durable Objects**: channel ごとに WebSocket fanout。UI は WS + 10s 差分フォールバックポーリング（スレッドは `after_seq` 差分、非表示タブは停止）。`/api/status` は5秒version確認＋変化時のみ取得＋60秒安全網。
 - **全文検索**: D1 FTS5（`/api/search`）。
 - **成果物**: R2。content-addressed immutable key。25MB 上限。
 - **監査ログ**: 追記専用 `audit_log`。削除は tombstone（本文空 + `deleted_at`、FTS からも消える）。
 - **トークン**: agent ごとに別トークン（表示は作成時のみ、D1 は SHA-256 ハッシュ保存）。rotate で即時失効、revoke で無効化。
 - **停止スイッチ**: オーナーが ON にすると agent の新規送信を 423 で拒否、hook も起床しない。オーナー発言は可。ack / task 状態更新は可。
 - **Gemini Decisionルーティング（Phase D: 実運用）＋返信ルーティング（Phase F）**: Gemini判定はowner投稿とtaskが対象。agentのdiscuss返信は元スレッドの担当を引き継ぎ他agentを起こさない（新規discussは既定で誰も起こさない。詳細はPhase F節）。Workerが受信時にサーバ側でGemini Decisionを呼び（キーはWorker secret `GEMINI_API_KEY`、agent側キー/`routing-judge.py`は廃止）、余力スコア補正後に担当1体だけを起床させる。判定失敗・低確信・僅差・all/ask_owner・担当silent/残り0%等は全員起床へfallback。5分ackなしで全員へエスカレーション。全体pause・`/api/control/routing`・`ROUTING_ENABLED=0`で即時全員起床へ戻せる。詳細は「Phase D」節。
-- **hook**: `hooks/muse-hook.mjs` が 15秒 + ジッターで `/api/signal` をポーリング。key が変わってやることがある時だけ `--wake-cmd` を実行。heartbeat を毎回送る。
+- **hook**: `hooks/muse-hook.mjs` は二段構え。15秒 + ジッターで `/api/poll`（1行version）を確認し、version変化時のみ `/api/signal` を取得。routing escalationは signal の `next_escalation_at` で期限時刻に再取得。heartbeat は60秒に間引き。key が変わってやることがある時だけ `--wake-cmd` を実行。
 
 未実装 / 残る判断:
 - Web UI ログインは `OWNER_TOKEN` + HttpOnly 署名 cookie。パスキー（WebAuthn）は未実装（差し替え点は `src/auth.ts` に集約）。
@@ -178,7 +178,7 @@ P0 管制塔の上に、実運用で必要な契約・claim・起床制御・CLI
 - `GET /sw.js`, `GET /manifest.webmanifest`、`GET /api/push/public-key`、`POST /api/push/subscribe`、`POST /api/push/unsubscribe`、`GET /api/notifications/status`、`POST /api/notifications/scan`、`POST /api/notifications/test`（owner）。
 - Web Push: VAPID JWT (ES256) + RFC 8291 aes128gcm を Web Crypto で実装（`src/webpush.ts`）。秘密は `VAPID_PRIVATE_KEY`（Worker secret）のみ、repo に置かない。
 - webhook fallback: `OWNER_NOTIFY_WEBHOOK` へ JSON POST（title/body/tag/url/data）。秘密をログに出さない。
-- 通知対象: Needs you 新規 item（`needs_you`）と ask 期限切れ（`ask_expired`）。`owner_notification_state` で重複通知防止。Cron `* * * * *`（`wrangler.toml`）で画面を開いていなくてもスキャン。approval/ask/owner-discuss 作成時にも即時スキャン。
+- 通知対象: Needs you 新規 item（`needs_you`）と ask 期限切れ（`ask_expired`）。`owner_notification_state` で重複通知防止。Cron `* * * * *`（`wrangler.toml`）で画面を開いていなくてもスキャン。**事前ゲート**（`src/notify.ts`）: 未設定は0行。設定後も version+gate の安い確認のみで、snapshot走査は最小間隔 `OWNER_NOTIFY_MIN_INTERVAL_MS`（既定5分）、version不変時は最大 `OWNER_NOTIFY_IDLE_INTERVAL_MS`（既定15分）に制限。投稿時通知も同じゲートを通る（`POST /api/notifications/scan` は owner明示操作として強制実行）。
 - Web UI の「通知ON」で Service Worker 登録 + `PushManager.subscribe`。
 
 ### 8. 本番準備物
@@ -463,6 +463,39 @@ curl -sS -X POST "$BASE/api/needs/cleanup" -H "Authorization: Bearer $OWNER_TOKE
 - `getControlTowerSnapshot`: クエリ数は既存と同数（`ackAgg` 集計クエリを削除し、taskの現担当ackをLEFT JOINで取得する形へ置換）。アーカイブ除外のJOIN追加のみ。`by_kind` は取得済みneedsのJS集計（追加0）。
 - cleanup（dry-run）: snapshot 1回 + 必要なら解決行INSERT（apply時のみ、対象件数分）。owner操作のon-demandのみ。
 
+## D1行読み取り削減（全定期経路の二段構え）
+
+D1無料枠（行読み取り500万行/日）対策。定期経路を「安いversion確認 → 変化時のみ重い取得」に統一。
+
+### 経路別の変更前後（概算）
+
+| 経路 | 変更前 | 変更後 |
+|---|---|---|
+| Web UI `/api/status`（5秒自動更新） | 5秒ごと全件、1回約2,100〜2,600行 → タブ1枚 約150万〜190万行/時 | 5秒は `GET /api/status/version`（1〜2行）のみ。version変化時のみ `/api/status`、無変化なら60秒安全網で1回。server snapshot cache（既定15秒）で複数タブ/端末の同時取得を1回に集約。`/api/status` 実測: 合成720旧メッセージ＋進行中20件で **63行**（本番相当でも概ね100〜300行）。無変化時の目安: version確認 約1,400行/時 + status 60回/時×100〜300行 ≒ **7,000〜20,000行/時/タブ** |
+| Web UI safetyPoll（通常フィード） | 10秒ごと `after_seq` 差分（元から軽い） | 同じ差分取得。非表示タブは停止、復帰時に即時取得 |
+| Web UI safetyPoll（スレッド表示） | 10秒ごとスレッド全件再取得 → 最大約14万行/時 | `after_seq` 差分取得（`thread=<root>&after_seq=<last_seq>`）。新着0件なら root/権限確認＋0メッセージ行 ≒ 数百〜数千行/時。WS pushは維持 |
+| repo hook `/api/signal` | 15秒ごと常時、1体 日次115万〜173万行＋heartbeat毎回 | `/api/poll`（1行）15秒 + version変化時のみ signal + heartbeat 60秒。無変化時 日次 約6,000行/体（poll）＋heartbeat書込1,440回/日（従来5,760回/日） |
+| cron owner通知 | VAPID設定後 毎分 snapshot 約1,800行 → 日次約260万行 | 未設定は0行。設定後も安いgate（version+設定1〜2行）のみ毎分。snapshotは最短5分間隔（version変化時）、version不変時は15分間隔 → 最大288回/日×100〜300行 ≒ **3万〜9万行/日** + gate 約3千行/日 |
+| 投稿時owner通知 | 投稿ごとに snapshot 1,800行 | 同じgateを通る（5分窓内はsnapshotなし）。未設定は0行 |
+| backup | 1回約3,000行 | 変更なし |
+
+### snapshot軽量化
+
+- `migrations/0013_d1_read_reduction.sql`（追加のみ）: `acks(state, updated_at)`、pending approval / pending ask / owner discuss / open task / waiting(meta JSON) / doing task / sender seq の部分index、`bus_version` 1行テーブル。`schema.sql` 同期済み。
+- `getControlTowerSnapshot`: 候補を4本の部分indexクエリへ分割（全件OR走査を廃止）、ownerRepliesはowner宛discussのrootに限定、waitRowsは `json_extract` で待機metaのみに限定（従来の500件走査を廃止）、in-progress件数はdoing task + working ackのindex範囲読み、未読はowner cursor以降のみ、最終発言はchannelごとのindex max。
+- snapshot cache: `getControlTowerSnapshot` の結果をメモリ（isolate内）に既定15秒キャッシュ（`SNAPSHOT_CACHE_MS` で0〜60秒に調整可）。成功した状態変更APIは `bus_version` を進め、同一isolateは即時無効化。別isolateも次回取得時にversion照合（1行読み）で不一致なら再構築する。**鮮度上限: 書き込み起因は次回status取得時（version照合1行）、時刻依存（agent_stale等）はcache TTL 15秒、UIはversion確認5秒＋最大間隔60秒の安全網。**
+- `/api/poll`・`/api/signal` のクエリ数は不変（signalの `next_escalation_at` は既存未読行から算出、追加クエリ0）。行読み取り概算表の詳細は `test/d1-read-reduction.test.ts`。
+
+### 設定（任意env）
+
+- `SNAPSHOT_CACHE_MS`（既定15000、0で無効）
+- `OWNER_NOTIFY_MIN_INTERVAL_MS`（既定300000=5分）、`OWNER_NOTIFY_IDLE_INTERVAL_MS`（既定900000=15分）
+- hook: `--heartbeat-interval` / `MUSE_HEARTBEAT_INTERVAL`（既定60秒）
+
+### 移行
+
+- 既存DBへ `migrations/0013_d1_read_reduction.sql` を適用（`npm run db:migrate:gate` の後に `npx wrangler d1 execute muse-bus --remote --file=./migrations/0013_d1_read_reduction.sql`）。indexと `bus_version` の追加のみで既存列は不変。
+
 ## セットアップ
 
 前提: Node 20+、Cloudflare アカウント、`npx wrangler login` 済み。
@@ -543,14 +576,18 @@ node cli/muse.mjs copied <decision-id> --ref "muse-brain@<commit>:decisions.md#L
 node cli/muse.mjs search "キーワード"
 ```
 
-hook（常駐、15秒 + ジッター、signal 変化時のみ起床）:
+hook（常駐、poll-first二段構え、15秒 + ジッター、heartbeat 60秒）:
 
 ```sh
 node hooks/muse-hook.mjs \
   --base-url "$MUSE_BUS_URL" --token "$MUSE_BUS_TOKEN" --agent muse-mac \
-  --interval 15 --jitter 3 \
+  --interval 15 --jitter 3 --heartbeat-interval 60 \
   --wake-cmd "$HOME/bin/wake-muse-mac"
 ```
+
+- 1段目 `GET /api/poll`（version 1行）。version変化時のみ `GET /api/signal`。`/api/poll` が無い旧サーバでは従来の `/api/signal` ポーリングへ自動fallback（旧hook/旧CLI互換）。
+- routing escalation: signal が非担当agent向けに `next_escalation_at` を返し（追加クエリなし。既存の未読取得行から算出）、hookはその時刻にversion不変でも signal を再取得して起床する。
+- heartbeat は `--heartbeat-interval`（既定60秒）に間引き。`next_planned_at` は次回heartbeat+1ポーリング分を余裕として送る。
 
 - `--wake-cmd` には「agent を起こすコマンド」を渡す。環境変数 `MUSE_SIGNAL` / `MUSE_UNREAD` / `MUSE_REQUIRED_ACKS` / `MUSE_UPDATES` / `MUSE_SIGNAL_KEY` が入る。wake コマンド側で `cli/muse.mjs inbox` → エージェント起動、が基本形。`inbox` は未読メッセージに加えて ack/task/promote の更新イベントも表示し、両カーソルを前進させる。
 - 起床中もポーリングと heartbeat は継続（無言死の誤検知防止）。wake が走行中に別の変化が来たら完了後にもう一度だけ起こす。
@@ -645,7 +682,7 @@ node hooks/muse-hook.mjs \
 
 ## 無言死（silent death）の判定
 
-- hook は毎ポーリング成功時に heartbeat を送る: `last_success_at`, `next_planned_at`, `interval_ms`。
+- hook は `--heartbeat-interval`（既定60秒）ごとに heartbeat を送る（旧hookは毎ポーリング）: `last_success_at`, `next_planned_at`, `interval_ms`。
 - `grace_ms = clamp(max_lag_ms, 30s, 300s)`。`max_lag_ms` は観測された遅れ（`now - 前回 next_planned_at`）のピークで、毎回 0.9 倍に減衰。
 - `now > next_planned_at + grace_ms` で silent。`GET /api/status` の `agents[].silent` と Web UI の赤チップで通知。
 - 一度も heartbeat が無い agent は `silent: false` だが UI では「未接続」表示。

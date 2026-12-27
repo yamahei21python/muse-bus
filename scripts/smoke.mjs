@@ -211,6 +211,13 @@ async function main() {
   const oppoCursor = ((statusCursors.json && statusCursors.json.cursors) || []).find(
     (c) => c.agent_id === 'muse-oppo' && c.channel_id === channelId,
   );
+  const statusVer = await call('GET', '/api/status/version', { token: ownerToken });
+  const statusVerAgent = await call('GET', '/api/status/version', { token: MAC });
+  check(
+    'status/version owner-only cheap poll returns numeric version',
+    statusVer.status === 200 && typeof statusVer.json.version === 'number' && statusVerAgent.status === 403,
+    { owner: statusVer.json, agent: statusVerAgent.status },
+  );
   await call('POST', '/api/heartbeat', {
     token: OPPO,
     body: { interval_ms: 15000, usage: { weekly_used_pct: 6, reset_at: '2027-01-01T11:02:00.000Z', extra_text: '追加残り48億トークン' } },
@@ -948,6 +955,8 @@ async function main() {
     appE.status === 200 && appEText.includes('id="needsPane"') && appEText.includes('id="needsList"') &&
       appEText.includes('id="waitingList"') && appEText.includes('id="needsOnlyBtn"') && appEText.includes('needs-mark') &&
       appEText.includes('id="notifyBtn"') &&
+      appEText.includes('setInterval(statusVersionPoll') && appEText.includes('/api/status/version') &&
+      appEText.includes('visibilitychange') &&
       appEText.includes('通知不可（未設定）') && appEText.includes('channelStateBanner') && appEText.includes('cs-needs-decision'), null);
   check('UI: voice input mic button / transient status / ja-JP fixed / no meta row served',
     appE.status === 200 && appEText.includes('id="voiceBtn"') && appEText.includes('id="voiceStatus" class="voiceStatus" hidden') &&

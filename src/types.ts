@@ -20,6 +20,10 @@ export interface Env {
   ROUTING_TIMEOUT_MS?: string;
   ROUTING_ESCALATION_MS?: string;
   ROUTING_GEMINI_BASE?: string;
+  // D1 read reduction knobs (optional; defaults in code).
+  SNAPSHOT_CACHE_MS?: string;
+  OWNER_NOTIFY_MIN_INTERVAL_MS?: string;
+  OWNER_NOTIFY_IDLE_INTERVAL_MS?: string;
 }
 
 export interface AgentRow {

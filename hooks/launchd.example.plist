@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Example launchd plist for an agent VM.
+  Example launchd plist for an agent VM (poll-first hook: /api/poll every 15s,
+  /api/signal only on version change or routing escalation, heartbeat 60s).
   1. Copy to ~/Library/LaunchAgents/io.muse.hook.<agent>.plist and edit paths.
   2. Keep the token out of the plist: store it in Keychain or a 600-perm env file wrapper.
      (EnvironmentalVariables here is shown for brevity; do not commit real tokens.)
@@ -23,6 +24,8 @@
     <string>15</string>
     <string>--jitter</string>
     <string>3</string>
+    <string>--heartbeat-interval</string>
+    <string>60</string>
     <string>--wake-cmd</string>
     <string>/Users/you/bin/wake-muse-mac</string>
   </array>
