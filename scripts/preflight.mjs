@@ -39,6 +39,8 @@ if (tables.has('ideas') && !ideaCols.has('claimed_via')) pendingMigrations.push(
 const routingCols = tables.has('routing_decisions') ? new Set(runSql('PRAGMA table_info(routing_decisions)').map((r) => r.name)) : new Set();
 const routingLiveMissing = tables.has('routing_decisions') && (!routingCols.has('mode') || !msgCols.has('routing_mode'));
 if (routingLiveMissing) pendingMigrations.push('0011_routing_live.sql');
+const gateMissing = !msgCols.has('gate_status');
+if (gateMissing) pendingMigrations.push('0012_task_gate.sql');
 
 const totals = one(`SELECT COUNT(*) AS messages,
   SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END) AS deleted_messages,
@@ -62,6 +64,7 @@ const result = {
   },
   ideas_pending_migration: !tables.has('ideas'),
   routing_pending_migration: routingLiveMissing,
+  gate_pending_migration: gateMissing,
   baseline: {
     messages: num(totals.messages),
     deleted_messages: num(totals.deleted_messages),

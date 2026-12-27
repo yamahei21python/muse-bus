@@ -81,6 +81,10 @@ export interface MessageRow {
   routing_mode?: 'single' | 'none' | 'broadcast' | string | null;
   routing_target?: string | null;
   routing_escalate_at?: string | null;
+  gate_status?: 'open' | 'cleared' | string | null;
+  gate_reason?: string | null;
+  gate_decision_id?: string | null;
+  gate_updated_at?: string | null;
   idempotency_key: string;
   meta: string;
   created_at: string;

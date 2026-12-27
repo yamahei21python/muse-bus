@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS messages (
   routing_mode TEXT,
   routing_target TEXT,
   routing_escalate_at TEXT,
+  -- Phase E task gate: NULL/cleared/open + reason + clearing decision message.
+  gate_status TEXT,
+  gate_reason TEXT NOT NULL DEFAULT '',
+  gate_decision_id TEXT,
+  gate_updated_at TEXT,
   idempotency_key TEXT NOT NULL,
   meta TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
@@ -79,6 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_channel_seq ON messages (channel_id, seq
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_channel_channel_seq ON messages (channel_id, channel_seq);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (thread_id, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_assignee ON messages (assignee_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_gate_open ON messages (gate_status) WHERE gate_status = 'open';
 CREATE INDEX IF NOT EXISTS idx_messages_type ON messages (type, seq);
 CREATE INDEX IF NOT EXISTS idx_agents_token_hash ON agents (token_hash);
 

@@ -151,6 +151,14 @@ export function serializeMessage(row: MessageRow, acks: AckRow[] = []) {
     pinned_at: row.pinned_at ?? null,
     pinned_by: row.pinned_by ?? null,
     pinned: !!row.pinned_at,
+    gate: row.gate_status
+      ? {
+          status: row.gate_status,
+          reason: row.gate_reason ?? '',
+          decision_id: row.gate_decision_id ?? null,
+          updated_at: row.gate_updated_at ?? null,
+        }
+      : null,
     meta,
     idempotency_key: row.idempotency_key,
     created_at: row.created_at,
@@ -1898,6 +1906,39 @@ export async function setPinned(
     .run();
 }
 
+// --- Phase E: minimal task gate ---
+// A gate blocks task execution (working ack / doing / done / new dispatch)
+// until the owner records a decision (promote or decision with source_id).
+export async function setTaskGateOpen(
+  db: D1Database,
+  input: { messageId: string; reason: string; now: string },
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE messages
+          SET gate_status = 'open', gate_reason = ?, gate_decision_id = NULL, gate_updated_at = ?
+        WHERE id = ? AND type = 'task' AND deleted_at IS NULL`,
+    )
+    .bind(input.reason, input.now, input.messageId)
+    .run();
+  return Number(res.meta?.changes ?? 0) > 0;
+}
+
+export async function clearTaskGateByDecision(
+  db: D1Database,
+  input: { messageId: string; decisionId: string; now: string },
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE messages
+          SET gate_status = 'cleared', gate_decision_id = ?, gate_updated_at = ?
+        WHERE id = ? AND gate_status = 'open'`,
+    )
+    .bind(input.decisionId, input.now, input.messageId)
+    .run();
+  return Number(res.meta?.changes ?? 0) > 0;
+}
+
 // --- control tower (Needs you / Waiting / channel state) ---
 
 export interface ControlTowerSnapshot {
@@ -1923,7 +1964,9 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
     .prepare(
       `SELECT * FROM messages
        WHERE deleted_at IS NULL AND superseded_by IS NULL
-         AND (type = 'approval_request' OR ask_status IS NOT NULL OR (type = 'discuss' AND assignee_id = 'owner' AND ask_status IS NULL))
+         AND (type = 'approval_request' OR ask_status IS NOT NULL
+              OR (type = 'discuss' AND assignee_id = 'owner' AND ask_status IS NULL)
+              OR gate_status = 'open')
        ORDER BY seq ASC LIMIT 500`,
     )
     .all<MessageRow>();
@@ -2015,6 +2058,27 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
     const rootId = m.thread_id ?? m.id;
     const base = mkBase(m, rootId);
     const deadlineRaw = typeof meta.deadline === 'string' && Number.isFinite(Date.parse(meta.deadline)) ? meta.deadline : null;
+
+    // Phase E: an open gate is an owner decision item; it is never resolved
+    // by /api/needs/resolve — only an owner-recorded decision clears it.
+    if (m.gate_status === 'open') {
+      needs.push({
+        ...base,
+        item_key: `gate:${m.id}`,
+        kind: 'gate',
+        waiting_on: 'owner',
+        title: `gate (decision待ち): ${m.body.slice(0, 120)}`,
+        decision: 'ownerのdecision記録で解除（それまでタスク実行をblock）',
+        detail: m.gate_reason || m.body,
+        options: [{ id: 'promote', label: 'decision記録（owner）' }],
+        deadline: null,
+        expired: false,
+        deadline_ms: null,
+        responsible_agent_id: m.assignee_id || (m.sender_id !== 'owner' ? m.sender_id : null),
+        meta: { gate_reason: m.gate_reason || '' },
+      });
+      continue;
+    }
 
     if (m.type === 'approval_request' && m.approval_status === 'pending') {
       const key = `approval:${m.id}`;

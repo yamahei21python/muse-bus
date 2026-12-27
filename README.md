@@ -91,7 +91,7 @@ agent VM (Mac / OPPO / X)                         Cloudflare
 - 型: `type='ask'`。本文 1..2000字、`options` 2〜4個（重複不可、各 ≤200字）、`deadline` 任意（ISO 日時）、宛先は `owner` 固定、priority 既定 1。サーバ側 `validateMessageInput` で検証。
 - **保存互換**: 既存 DB の `messages.type` CHECK を壊さないため、DB には `type='discuss'` + `ask_status` 列で保存し、API/serialize は `type='ask'` として返す（`ask_status IS NOT NULL` で識別）。`GET /api/messages?type=ask` / `type=discuss` も振り分け済み。
 - `POST /api/messages/:id/ask/answer`（別名 `POST /api/asks/:id/answer`）は owner 認証のみ。`{option_index}` または `{option/answer}`。回答イベントは**質問者のみ**（`agent_events.reason='ask_answer'` → 既存 hook の `signal.updates` で起床）。期限切れは Needs you で強調するだけで自動決定しない。
-- gate / Run/Task DAG は P1。
+- gate は Phase E で最小実装（下記 Phase E 節）。Run/Task DAG は P1。
 
 ### 4. worker_done 構造化 + dispatch fencing
 
@@ -302,6 +302,70 @@ P0 管制塔の上に、実運用で必要な契約・claim・起床制御・CLI
 - `test/routing-api.test.ts`: 単独起床（対象だけwake、他は未読維持）・fallback全項目で全員起床・明示指名・エスカレーション（未ack/working ack停止/cant即時）・kill switch（owner設定/env）・旧routing POST互換・peers新フィールドとリークなし・my-messages権限・owner_only不変・poll行読み不変・signalクエリ不変。
 - `scripts/smoke.mjs`: 上記APIの実サーバ確認 + キー未投入時の全員起床（fallback `missing_api_key`）確認。
 
+## Phase E: orca P0残り（Web UI統合＋gate）
+
+### 差分（orca P0）
+
+| 項目 | 状態 | 備考 |
+|---|---|---|
+| Needs you集約API / 選択肢即決API | 実装済み（Phase B） | `/api/needs-you` / `/api/needs/resolve` / approval / ask answer。今回UIから接続 |
+| ask（選択肢付き質問→回答で起床） | 実装済み（Phase B） | 今回Needs youペインに選択肢ボタン追加。gateと別物 |
+| worker_done構造化 + dispatch fencing | 実装済み（Phase B） | 回帰なし |
+| agent_stale / stale_working | 実装済み（Phase B） | Needs youに表示 |
+| 外部通知基盤（Web Push / webhook / PWA / SW） | 実装済み（Phase B） | 鍵未投入で無効。**UIの通知ONボタンは未実装→今回実装** |
+| wake/debounce / reply_policy | 実装済み（Phase B） | 不変 |
+| atomic claim / inbox | 実装済み（Phase B） | 不変 |
+| ルーティング実運用（Phase D） | 実装済み | 不変 |
+| 旧Web UI差分: Needs you専用ペイン | 未実装→**今回実装** | Needs you / Waiting を別セクション表示・即決 |
+| 旧Web UI差分: チャンネル状態色 | 未実装→**今回実装** | 色 + ラベル併記 + 開いたチャンネルの状態バナー + owner既読前進 |
+| 旧Web UI差分: 通知ONボタン | 未実装→**今回実装** | SW登録 + PushManager購読 + `/api/push/subscribe`。未設定は無効表示 |
+| Needs you / Waiting分離 | API実装済み（Phase B） | 今回UIでも別セクションに分離 |
+| gate（decision記録までタスクblock） | 未実装→**今回最小実装** | `POST /api/messages/:id/gate`、owner decisionのみ解除 |
+| 承認面owner限定 | 実装済み | 退行なし（agent 403をテスト） |
+| Run/Task DAG | 未実装（P1） | 今回範囲外 |
+
+### gate（最小実装）
+
+- 設置: `POST /api/messages/:id/gate`（**ownerのみ**、`{reason?}` ≤280字）。taskのみ・done済みは409。応答/message serializeに `gate: {status:'open', reason, decision_id, updated_at}`。
+- block対象（gate open中、`409 gate_open`）:
+  - assigneeの `working` ack（`cant`/`no_reply`は可）
+  - task status `doing` / `done`（`todo`は可）
+  - 新dispatch切替 `POST /api/messages/:id/dispatch`
+- 解除: **ownerのdecision記録のみ**。
+  - `POST /api/messages/:id/promote`（owner）→ decision作成 + `meta.source_id=task` → 自動解除
+  - `POST /api/messages` `type='decision'`, `meta.source_id=<task id>`（owner）→ 自動解除
+  - decision writer agentや他agentが promote / decision / gate / resolve で解除しようとすると **403 `gate_owner_only` / `owner_only`**。
+  - `POST /api/needs/resolve` の `gate:<task id>` は **400 `gate_requires_decision`**（ownerでも解決不可）。
+- Needs you / 状態色: open gateは Needs you に `kind='gate'`, `item_key='gate:<task>'`, `waiting_on='owner'` で出る（Waitingではない）。該当チャンネルは `needs_decision`（橙）。UIカードは「decision記録（owner）」のみで解決ボタンなし。
+- askとの区別: gateは `ask_status` を持たず ask answer APIは `not_an_ask`。ask回答は質問者のみ起床（`update:ask_answer`）しgateを解除しない。owner decisionはgateを解除するが未回答askを回答しない。
+- 権限: gate設置・解除・needs解決・ask回答・承認決定はすべてowner限定のまま。agentは403。
+- migration: `0012_task_gate.sql`（`messages.gate_*` 列 + partial index、追加のみ）。既存DBは0011適用後に0012のみ。
+
+### Web UI（owner `/app`）
+
+- **Needs youペイン**: ヘッダー `Needs you` ボタン（要判断バッジ）。ペイン内で
+  - `Needs you（あなたの判断待ち）`: 承認依頼（note+承認/拒否）、ask（選択肢ボタンで回答）、gate（decision記録）、discuss/ack_cant/stale_working/agent_stale（解決）を表示。`/api/needs-you` を開いた時/操作後に取得し、5秒status更新でも同じ内容を反映。
+  - `Waiting（待機中・判断待ちではない）`: `meta.waiting` の待機を別セクションに分離表示（待機解除ボタン付き）。
+  - 各カードから元メッセージへジャンプ。既読でも未解決は残る。
+- **チャンネル状態色**: `/api/status.channel_states` を使い、サイドバー各チャンネルに色（左ボーダー）+ **ラベル文字**（要判断/進行中/未読/完了/静か）+ 件数バッジを常に併記。フィード上部に `[状態] 待ち: ... — summary` バナー。チャンネルを開くと owner既読カーソルを前進（`POST /api/channels/:id/read`、best effort）。
+- **通知ONボタン**: `/api/push/public-key` で設定確認し、Service Worker (`/sw.js`) 登録 + `PushManager.subscribe` → `POST /api/push/subscribe`。購読済みなら「通知ON中」（クリックで解除）。VAPID未投入/非対応ブラウザ/通知拒否時は無効表示（「通知不可（未設定）」等）でアプリは通常動作。
+- 既存UI（composer/添付/アーカイブ/招待制/アイデアボード/検索/スレッド）は維持。inline JSは既存テストでparse確認。
+
+### D1行読み取り概算（Phase E）
+
+- `/api/poll`・`/api/signal`: **変更なし（追加0）**。gate列は既存のメッセージSELECTに乗るだけ（列追加のみ）。
+- `getControlTowerSnapshot`（`/api/status` 5秒 polls、`/api/needs-you`、`/api/channel-states`）: 既存の候補SELECTに `OR gate_status='open'` を追加しただけで**追加クエリ0**。gate open行がある場合のみ候補行に加わる（最大500行の既存上限内）。
+- `/api/status`（owner 5秒）: 既存のまま。UIのNeeds you表示はstatusの既存フィールドを再利用し、追加読みなし。`/api/needs-you` はペインを開いた時/操作後のみ。
+- `/api/push/public-key`: DB読み0（env参照のみ、ログイン時1回）。`/api/push/subscribe` は1行upsert+audit（on-demand）。
+- gate設置: message 1 + UPDATE 1 + audit 1 + 再取得1（on-demand）。gate解除: 既存decision作成経路 + source message 1 + UPDATE 1 + audit 1（on-demand）。
+- block判定: 既に取得済みのmessage行の `gate_status` 参照のみ（追加0）。
+
+### テスト
+
+- `test/gate.test.ts`: gate設置/block（working ack・doing/done・dispatch）/owner以外403/owner decisionで解除（promote・direct decision）/needs resolve不可/Needs you・Waiting分離/状態色/askとの区別。
+- `test/web-phase-e.test.ts`: inline JS parse、Needs youペインとWaiting分離、状態色クラス+ラベル、通知ONボタン（未設定無効・SW/Push購読）、gate表示と操作、既存UIマーカー回帰。
+- `scripts/smoke.mjs`: gate・owner限定403・Needs you/状態色・UI配信マーカーの実サーバ確認。
+
 ## セットアップ
 
 前提: Node 20+、Cloudflare アカウント、`npx wrangler login` 済み。
@@ -433,7 +497,8 @@ node hooks/muse-hook.mjs \
 | POST | `/api/channels/:id/read` | owner | `{last_seq?}` オーナー既読カーソル前進 |
 | POST | `/api/messages/:id/assign` | owner/sender | `{assignee_id}` 担当変更（招待制では新担当がメンバー必須） |
 | POST | `/api/messages/:id/copied` | writer/owner | `{ref}`（decision のみ） |
-| POST | `/api/messages/:id/promote` | writer/owner | `{body?}` → decision 作成 + source に `promoted_to` |
+| POST | `/api/messages/:id/promote` | writer/owner | `{body?}` → decision 作成 + source に `promoted_to`。gate openのsourceはownerのみ解除可（agent 403 gate_owner_only） |
+| POST | `/api/messages/:id/gate` | owner | `{reason?}` taskをgateでblock（open）。解除はownerのdecision記録（promote / type=decision meta.source_id）のみ |
 | GET/POST | `/api/cursors` | agent | 既読カーソル |
 | GET | `/api/messages/:id/routing-context` | agent | 互換: 判定入力（対象+直近10件+thread root+agent残量/working件数） |
 | POST | `/api/messages/:id/routing` | agent | 互換: shadow判定記録（live判定済みは上書き不可・起床に影響なし） |

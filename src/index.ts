@@ -512,7 +512,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (method === 'DELETE') return pinRoute(request, env, auth, pinMatch[1], false);
   }
 
-  const msgMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})(?:\/(ack|task|assign|copied|promote|routing|routing-context))?$/.exec(path);
+  const msgMatch = /^\/api\/messages\/([A-Za-z0-9_:-]{8,80})(?:\/(ack|task|assign|copied|promote|routing|routing-context|gate))?$/.exec(path);
   if (msgMatch) {
     const messageId = msgMatch[1];
     const action = msgMatch[2] ?? null;
@@ -531,6 +531,10 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (action === 'routing' && method === 'POST') return routingRecordRoute(request, env, auth, messageId);
     if (action === 'routing' && method === 'GET') return routingGetRoute(env, auth, messageId);
     if (action === 'routing-context' && method === 'GET') return routingContextRoute(env, auth, messageId);
+    if (action === 'gate' && method === 'POST') {
+      if (auth.kind !== 'owner') return fail('owner_only', 'gate operations require owner auth', 403);
+      return gateOpenRoute(request, env, auth, messageId);
+    }
     if (!action && method === 'DELETE') return deleteRoute(env, auth, messageId);
   }
 
@@ -1871,6 +1875,16 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
     meta.attachments = attachmentRows.map((art) => db.attachmentSnapshot(art));
   }
 
+  // Phase E: an owner decision that names a gated task (meta.source_id) clears
+  // its gate. Non-owner writes cannot clear or bypass a gate (403).
+  let gateSource: MessageRow | null = null;
+  if (input.type === 'decision' && typeof meta.source_id === 'string' && /^[A-Za-z0-9_:-]{8,80}$/.test(meta.source_id)) {
+    gateSource = await db.getMessage(env.DB, meta.source_id);
+    if (gateSource && !gateSource.deleted_at && gateSource.gate_status === 'open' && auth.kind !== 'owner') {
+      return fail('gate_owner_only', 'clearing a gate requires an owner-recorded decision', 403);
+    }
+  }
+
   const id = db.newId('msg');
   const now = db.nowIso();
   const nowMs = Date.now();
@@ -1976,6 +1990,23 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
       now,
     });
   }
+  if (
+    input.type === 'decision' &&
+    auth.kind === 'owner' &&
+    gateSource &&
+    !gateSource.deleted_at &&
+    gateSource.gate_status === 'open'
+  ) {
+    const cleared = await db.clearTaskGateByDecision(env.DB, {
+      messageId: gateSource.id,
+      decisionId: result.row.id,
+      now,
+    });
+    if (cleared) {
+      await db.audit(env.DB, 'owner', 'gate.clear', { id: gateSource.id, decision_id: result.row.id }, now);
+      await publishMessageUpdate(env, gateSource.id);
+    }
+  }
 
   await db.audit(
     env.DB,
@@ -2000,6 +2031,32 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
   return json({ ok: true, message, deduplicated: false }, 201);
 }
 
+// Phase E: minimal task gate. Only the owner can place a gate; clearing is
+// only possible via an owner-recorded decision (promote / decision source_id).
+async function gateOpenRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
+  const body = await readJson(request);
+  if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const msg = await db.getMessage(env.DB, messageId);
+  if (!msg || msg.deleted_at) return fail('message_not_found', 'message not found', 404);
+  const denied = await messageWriteGate(env, auth, msg.channel_id);
+  if (denied) return denied;
+  if (msg.type !== 'task') return fail('not_a_task', 'only task messages can be gated', 400);
+  if (msg.task_status === 'done') return fail('task_already_done', 'cannot gate a completed task', 409);
+  let reason = '';
+  if (body.reason !== undefined && body.reason !== null) {
+    if (typeof body.reason !== 'string') return fail('validation_failed', 'reason must be a string', 400, { errors: ['invalid_reason'] });
+    reason = body.reason.trim();
+    if (Array.from(reason).length > 280) return fail('validation_failed', 'reason max 280 chars', 400, { errors: ['reason_too_long'] });
+  }
+  const now = db.nowIso();
+  const alreadyOpen = msg.gate_status === 'open';
+  const changed = await db.setTaskGateOpen(env.DB, { messageId, reason, now });
+  if (!changed) return fail('task_already_done', 'cannot gate this task', 409);
+  await db.audit(env.DB, 'owner', 'gate.open', { id: messageId, reason, reopened: alreadyOpen }, now);
+  await publishMessageUpdate(env, messageId);
+  return json({ ok: true, message: await loadSerializedMessage(env, messageId) }, alreadyOpen ? 200 : 201);
+}
+
 async function ackRoute(request: Request, env: Env, auth: Auth, messageId: string): Promise<Response> {
   if (auth.kind !== 'agent') return fail('agent_only', 'acks must come from an agent token', 403);
   const body = await readJson(request);
@@ -2020,6 +2077,9 @@ async function ackRoute(request: Request, env: Env, auth: Auth, messageId: strin
     !canWorkTask({ isOwner: false, actor: auth.actor, assigneeId: msg.assignee_id, action: 'ack' })
   ) {
     return fail('task_ack_assignee_only', 'only the assignee can ack a task; others read/discuss only', 403);
+  }
+  if (msg.type === 'task' && msg.gate_status === 'open' && validated.value.state === 'working') {
+    return fail('gate_open', 'task is blocked by an open gate until the owner records a decision', 409);
   }
   if (db.isAskRow(msg) && msg.assignee_id === 'owner') {
     return fail('ask_owner_only', 'asks are answered by the owner', 403);
@@ -2276,6 +2336,9 @@ async function taskRoute(request: Request, env: Env, auth: Auth, messageId: stri
   ) {
     return fail('task_assignee_only', 'only the assignee (or owner) can update task status; others read/discuss only', 403);
   }
+  if (msg.gate_status === 'open' && (validated.value === 'doing' || validated.value === 'done')) {
+    return fail('gate_open', 'task is blocked by an open gate until the owner records a decision', 409);
+  }
 
   const now = db.nowIso();
 
@@ -2500,6 +2563,9 @@ async function dispatchRotateRoute(request: Request, env: Env, auth: Auth, messa
   if (msg.type !== 'task') return fail('not_a_task', 'message is not a task', 400);
   if (!canManageTaskDispatch(auth, msg)) {
     return fail('task_assignee_only', 'only the assignee (or owner) can rotate dispatch', 403);
+  }
+  if (msg.gate_status === 'open') {
+    return fail('gate_open', 'task is blocked by an open gate until the owner records a decision', 409);
   }
   const body = await readJson(request);
   if (body === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
@@ -2752,6 +2818,14 @@ async function resolveNeedsItem(
     });
     return { ok: true, inserted: r.inserted, row: null, messageId: '', agentId };
   }
+  if (kindRaw === 'gate') {
+    return {
+      ok: false,
+      error: 'gate_requires_decision',
+      message: 'gate is cleared only by an owner-recorded decision (POST /api/messages/:id/promote or type=decision with meta.source_id)',
+      status: 400,
+    };
+  }
   if (!['discuss', 'ack_cant', 'stale_working', 'waiting'].includes(kindRaw)) {
     return { ok: false, error: 'invalid_item_key', message: 'unsupported item_key prefix', status: 400 };
   }
@@ -2905,6 +2979,9 @@ async function promoteRoute(request: Request, env: Env, auth: Auth, sourceId: st
   const deniedPromote = await messageWriteGate(env, auth, source.channel_id);
   if (deniedPromote) return deniedPromote;
   if (source.type === 'decision') return fail('already_decision', 'source is already a decision', 400);
+  if (source.gate_status === 'open' && auth.kind !== 'owner') {
+    return fail('gate_owner_only', 'clearing a gate requires an owner-recorded decision', 403);
+  }
 
   const sourceMeta = db.parseMeta(source.meta);
   let promoteKey = `promote:${source.id}`;
@@ -2963,6 +3040,16 @@ async function promoteRoute(request: Request, env: Env, auth: Auth, sourceId: st
   if (result.inserted) {
     sourceMeta.promoted_to = result.row.id;
     await db.updateMessageMeta(env.DB, source.id, sourceMeta);
+    if (auth.kind === 'owner' && source.gate_status === 'open') {
+      const cleared = await db.clearTaskGateByDecision(env.DB, {
+        messageId: source.id,
+        decisionId: result.row.id,
+        now,
+      });
+      if (cleared) {
+        await db.audit(env.DB, 'owner', 'gate.clear', { id: source.id, decision_id: result.row.id }, now);
+      }
+    }
     if (source.sender_id !== auth.actor) {
       await db.addAgentEvent(env.DB, source.sender_id, source.id, 'promoted', now, 'high');
     }
