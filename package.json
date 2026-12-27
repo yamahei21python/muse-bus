@@ -20,7 +20,9 @@
     "db:migrate:local": "wrangler d1 execute muse-bus --local --file=./migrations/0008_runtime_p0.sql",
     "db:migrate:ideas": "wrangler d1 execute muse-bus --remote --file=./migrations/0009_ideas.sql",
     "db:migrate:ideas:local": "wrangler d1 execute muse-bus --local --file=./migrations/0009_ideas.sql",
-    "seed:ideas": "node scripts/seed-ideas.mjs"
+    "seed:ideas": "node scripts/seed-ideas.mjs",
+    "db:migrate:autostart": "wrangler d1 execute muse-bus --remote --file=./migrations/0010_idea_autostart.sql",
+    "db:migrate:autostart:local": "wrangler d1 execute muse-bus --local --file=./migrations/0010_idea_autostart.sql"
   },
   "engines": {
     "node": ">=18"

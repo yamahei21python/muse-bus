@@ -18,7 +18,9 @@ node scripts/preflight.mjs --remote
 npx wrangler d1 execute muse-bus --local  --file=./migrations/0008_runtime_p0.sql
 # Existing DB that already applied 0001..0008 (production): apply 0009 only
 npx wrangler d1 execute muse-bus --local --file=./migrations/0009_ideas.sql
-npm run db:migrate:ideas   # remote 0009
+# Existing DB already on 0009 (current production): apply 0010
+npx wrangler d1 execute muse-bus --local --file=./migrations/0010_idea_autostart.sql
+npm run db:migrate:autostart   # remote 0010
 
 # 3. verify schema + counts
 node scripts/preflight.mjs --remote
@@ -33,6 +35,7 @@ node scripts/smoke-runtime.mjs "$BASE" "$OWNER_TOKEN"
 |---|---|---|
 | 0008 | `0008_runtime_p0.sql` | `ask_*` / `reply_policy` / `superseded_by` / `pinned_*` on messages, `acks.dispatch_id`, `agent_events.importance`, `task_dispatches`, `message_resolutions`, `message_claims`, `wake_log`, `push_subscriptions`, `owner_notification_state`, `agent_resolutions`, existing task dispatch backfill. Additive only (does not recreate membership) |
 | 0009 | `0009_ideas.sql` | `ideas` table for Phase C1 idea board (additive only; no existing table changed) |
+| 0010 | `0010_idea_autostart.sql` | `ideas.claimed_via` ('manual'|'auto') for Phase C2 auto-start (additive only) |
 
 ## Rollback
 

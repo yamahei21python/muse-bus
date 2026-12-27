@@ -219,6 +219,25 @@ P0 管制塔の上に、実運用で必要な契約・claim・起床制御・CLI
 - D1行読み取り: poll/signal経路に追加クエリなし。`GET /api/ideas` は最大200行 + 期限切れ更新1文、`GET /api/ideas/:id` 1行、claimは更新1文+取得1行（on-demandのみ）。
 - C2自動着手の設計: `docs/phase-c2-autostart-design.md`（C1本番実測後に別patchで実装）。
 
+## Phase C2: アイデア自動着手（安全弁つき）
+
+- 判定は hook（各agent）側、claimの原子性と条件検証はサーバ側。
+- トリガー（全て必須）: `weekly reset - now <= 3h` / `remaining >= 5%` / `usage_stale=false` / `pending_tasks=0` / `required_acks=0` / `paused=false` / `state=ready` / `auto_ok=1` / `external_irreversible=0` / `risk=low` / `cooldown_until <= now` / 自agentにclaimedカードなし。
+- 予算: 2%温存 (`available = remaining - 2`)、1回上限 `cap = min(remaining/2, 2)`。`expected_usage_pct <= min(available, cap)` のみ。
+- サーバAPI:
+  - `POST /api/ideas/:id/auto-claim`（agent tokenのみ）— 上記全条件と `agent_status` の usage/reset/stale、pending task/required ack件数、claimed重複なしを検証。条件外は409（pauseは423）。条件付き単一UPDATEでclaimし、`claim_expires_at = weekly_reset_at`、`claimed_via='auto'`。並列claim・同一agentの並列2カードclaimでも1件のみ成功。
+  - `POST /api/ideas/:id/claim` `{mode:'auto'}` も同じ検証経路。
+  - `POST /api/ideas/:id/fail`（assignee/owner）`{failure_reason, cooldown_until?}` — `state=ready`、担当/claimクリア、`failure_reason`1行、`cooldown_until`（既定は claim期限=リセット時刻）を保存。cooldown中はauto-claim拒否。
+  - 完了は既存 `POST /api/ideas/:id/complete`。`claimed_via='auto'` のカードは開始時・完了時に `general` へbus報告を1件ずつ自動投稿（冪等キー付き）。
+- hook (`hooks/muse-hook.mjs`):
+  - 既存の `GET /api/signal` 応答と `subscription-status` usage（既存取得経路）を再利用。通常pollでの追加取得なし。
+  - トリガー成立時のみ（かつ既定10分スロットル）`GET /api/ideas?limit=200` を on-demand 取得して純粋関数 `hooks/autostart.mjs` で判定し、1件をauto-claim。成功時は既存 `--wake-cmd` を `MUSE_AUTO_IDEA_ID/TITLE/JSON/RESET_AT` 付きで起動。
+  - 停止: `MUSE_AUTO_START=0|off|false` または `--no-auto-start`、全体pause、ownerによる `auto_ok` 解除。
+  - 追加引数は任意のみ（既存起動引数は不変）: `--usage-cmd` 既存、`--auto-start-interval-min`（既定10）、`--auto-start=off`。
+- migration: `0010_idea_autostart.sql`（`ideas.claimed_via` 追加のみ）。既存本番(0009適用済)は0010のみ適用。
+- 行読み取り: poll/signal経路は不変。hookの追加読みはトリガー成立時のみ `ideas` 最大200行（既定10分に1回以下）。auto-claim 1回は `agent_status` 1 + setting 1 + `ideas` 2 + pending/required count 各1 + insert/reportで数行（on-demand）。
+- テスト: `test/autostart.test.ts`（境界・予算・カード条件・hook/server純粋関数一致）、`test/autostart-api.test.ts`（サーバ条件検証・並列claim・fail/cooldown・期限切れ復帰）、`test/hook-autostart.test.ts`（hook実配線・無効化フラグ）。
+
 ## セットアップ
 
 前提: Node 20+、Cloudflare アカウント、`npx wrangler login` 済み。

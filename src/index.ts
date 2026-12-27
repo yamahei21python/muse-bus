@@ -47,6 +47,7 @@ import { webPushConfigured } from './webpush';
 import { renderAppHtml } from './web';
 import { buildPeerStatusView } from './peers';
 import * as ideas from './ideas';
+import * as auto from './autostart';
 import { buildChannelExportJson, buildChannelExportMarkdown } from './export';
 import {
   ROUTING_CHOICES,
@@ -289,7 +290,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   // --- Phase C1 idea board ---
   if (path === '/api/ideas' && method === 'GET') return ideasListRoute(env, url, auth);
   if (path === '/api/ideas' && method === 'POST') return ideaCreateRoute(request, env, auth);
-  const ideaMatch = /^\/api\/ideas\/([A-Za-z0-9_:-]{8,80})(?:\/(claim|complete))?$/.exec(path);
+  const ideaMatch = /^\/api\/ideas\/([A-Za-z0-9_:-]{8,80})(?:\/(claim|complete|auto-claim|fail|auto-fail))?$/.exec(path);
   if (ideaMatch) {
     const ideaId = ideaMatch[1];
     const ideaAction = ideaMatch[2] ?? null;
@@ -297,6 +298,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (!ideaAction && (method === 'PATCH' || method === 'POST' || method === 'PUT')) return ideaUpdateRoute(request, env, auth, ideaId);
     if (ideaAction === 'claim' && method === 'POST') return ideaClaimRoute(request, env, auth, ideaId);
     if (ideaAction === 'complete' && method === 'POST') return ideaCompleteRoute(request, env, auth, ideaId);
+    if (ideaAction === 'auto-claim' && method === 'POST') return ideaAutoClaimRoute(env, auth, ideaId);
+    if ((ideaAction === 'fail' || ideaAction === 'auto-fail') && method === 'POST') return ideaFailRoute(request, env, auth, ideaId);
   }
 
   // --- channels ---
@@ -1100,6 +1103,7 @@ async function ideaClaimRoute(request: Request, env: Env, auth: Auth, ideaId: st
   }
   const raw = await readJson(request);
   if (raw === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  if (raw.mode === 'auto') return ideaAutoClaimRoute(env, auth, ideaId);
   const parsed = ideas.validateIdeaClaim(raw);
   if (!parsed.ok) return fail('validation_failed', 'invalid claim ttl', 400, { errors: parsed.errors });
   const nowMs = Date.now();
@@ -1135,6 +1139,181 @@ async function ideaClaimRoute(request: Request, env: Env, auth: Auth, ideaId: st
   return json({ ok: true, idea: fresh ? ideas.serializeIdea(fresh) : null, deduplicated: false });
 }
 
+
+async function appendIdeaReport(
+  env: Env,
+  actor: string,
+  text: string,
+  idemKey: string,
+  now: string,
+): Promise<string | null> {
+  const channel = await db.getChannel(env.DB, 'general');
+  if (!channel) return null;
+  const res = await db.insertMessageIfNew(env.DB, {
+    id: db.newId('msg'),
+    channel_id: 'general',
+    sender_id: actor,
+    type: 'discuss',
+    priority: 0,
+    thread_id: null,
+    body: text.slice(0, 20000),
+    assignee_id: null,
+    task_status: null,
+    approval_status: null,
+    ask_status: null,
+    reply_policy: 'optional',
+    idempotency_key: idemKey,
+    meta: JSON.stringify({ kind: 'idea_autostart', origin: idemKey }),
+    created_at: now,
+  });
+  if (res.inserted) {
+    await db.bumpChannelAudience(env.DB, channel, actor, now);
+    const message = db.serializeMessage(res.row, []);
+    await publish(env, 'general', { kind: 'message', message });
+  }
+  return res.row.id;
+}
+
+async function ideaAutoClaimRoute(env: Env, auth: Auth, ideaId: string): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'auto-claim is for agent tokens', 403);
+  if (await db.isPaused(env.DB)) {
+    return fail('agents_paused', 'owner stop switch is ON: auto-claim is blocked', 423);
+  }
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  await ideas.revertExpiredIdeas(env.DB, now);
+  const idea = await ideas.getIdea(env.DB, ideaId);
+  if (!idea) return fail('idea_not_found', 'idea not found', 404);
+
+  const status = await db.getAgentStatus(env.DB, auth.actor);
+  const usage = status
+    ? {
+        weekly_used_pct: status.usage_weekly_used_pct,
+        reset_at: status.usage_reset_at,
+        reported_at: status.usage_reported_at,
+      }
+    : null;
+  const [pendingTasks, requiredAcks] = await Promise.all([
+    ideas.countPendingTasksForAgent(env.DB, auth.actor),
+    ideas.countRequiredAcksForAgent(env.DB, auth.actor),
+  ]);
+  const triggers = auto.evaluateAutoStartTriggers({
+    nowMs,
+    paused: false,
+    pendingTasks,
+    requiredAcks,
+    usage,
+  });
+  if (!triggers.ok) {
+    return fail(triggers.reason, `auto-start rejected: ${triggers.reason}`, 409);
+  }
+  if (await ideas.hasActiveClaimByAgent(env.DB, auth.actor)) {
+    return fail('already_has_claimed', 'auto-start rejected: agent already has a claimed idea', 409);
+  }
+  const card = auto.evaluateIdeaCard(idea, { nowMs, budget: triggers.budget });
+  if (!card.ok) {
+    return fail(card.reason, `auto-start rejected: ${card.reason}`, 409);
+  }
+  const claimed = await ideas.autoClaimIdeaAtomic(env.DB, {
+    id: ideaId,
+    agentId: auth.actor,
+    nowIso: now,
+    expiresIso: triggers.reset_at,
+    maxExpectedPct: triggers.budget.max_expected_pct,
+  });
+  if (!claimed) {
+    const cur = await ideas.getIdea(env.DB, ideaId);
+    if (!cur) return fail('idea_not_found', 'idea not found', 404);
+    if (await ideas.hasActiveClaimByAgent(env.DB, auth.actor)) {
+      return fail('already_has_claimed', 'auto-start rejected: agent already has a claimed idea', 409);
+    }
+    return fail(
+      cur.state === 'claimed' ? 'already_claimed' : 'idea_not_ready',
+      cur.state === 'claimed' ? 'idea is already claimed' : 'idea is no longer eligible',
+      409,
+      { idea: ideas.serializeIdea(cur) },
+    );
+  }
+  await db.audit(
+    env.DB,
+    auth.actor,
+    'idea.auto_claim',
+    {
+      id: ideaId,
+      expires_at: triggers.reset_at,
+      remaining_pct: triggers.remaining_pct,
+      cap_pct: triggers.budget.cap_pct,
+      expected_usage_pct: idea.expected_usage_pct,
+    },
+    now,
+  );
+  const reportId = await appendIdeaReport(
+    env,
+    auth.actor,
+    `【自動着手 開始】${idea.title} (idea=${ideaId}) expected=${idea.expected_usage_pct}% cap=${triggers.budget.cap_pct}% reset=${triggers.reset_at}`,
+    `idea-auto-start:${ideaId}:${now}`,
+    now,
+  );
+  const fresh = await ideas.getIdea(env.DB, ideaId);
+  return json({
+    ok: true,
+    idea: fresh ? ideas.serializeIdea(fresh) : null,
+    deduplicated: false,
+    budget: triggers.budget,
+    reset_at: triggers.reset_at,
+    report_message_id: reportId,
+  });
+}
+
+async function ideaFailRoute(request: Request, env: Env, auth: Auth, ideaId: string): Promise<Response> {
+  if (auth.kind === 'agent' && (await db.isPaused(env.DB))) {
+    return fail('agents_paused', 'owner stop switch is ON: agent idea writes are blocked', 423);
+  }
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  await ideas.revertExpiredIdeas(env.DB, now);
+  const row = await ideas.getIdea(env.DB, ideaId);
+  if (!row) return fail('idea_not_found', 'idea not found', 404);
+  if (row.state !== 'claimed') return fail('idea_not_claimed', 'idea is not claimed', 409);
+  if (auth.kind === 'agent' && row.assignee_id !== auth.actor) {
+    return fail('idea_forbidden', 'only the assignee (or owner) can release this idea', 403);
+  }
+  const raw = await readJson(request);
+  if (raw === INVALID_JSON) return fail('invalid_json', 'request body must be a JSON object', 400);
+  const reason = typeof raw.failure_reason === 'string' ? raw.failure_reason.trim() : '';
+  if (!reason) return fail('validation_failed', 'failure_reason is required', 400, { errors: ['failure_reason_required'] });
+  if (Array.from(reason).length > 1000) return fail('validation_failed', 'failure_reason too long', 400, { errors: ['failure_reason_too_long'] });
+  let cooldownUntil: string | null = null;
+  if (raw.cooldown_until !== undefined && raw.cooldown_until !== null && raw.cooldown_until !== '') {
+    if (typeof raw.cooldown_until !== 'string' || !Number.isFinite(Date.parse(raw.cooldown_until))) {
+      return fail('validation_failed', 'invalid cooldown_until', 400, { errors: ['invalid_cooldown_until'] });
+    }
+    cooldownUntil = new Date(Date.parse(raw.cooldown_until)).toISOString();
+  } else if (row.claim_expires_at) {
+    cooldownUntil = row.claim_expires_at;
+  } else {
+    const st = await db.getAgentStatus(env.DB, auth.actor);
+    cooldownUntil = st?.usage_reset_at || new Date(nowMs + 7 * 24 * 3600 * 1000).toISOString();
+  }
+  await ideas.updateIdeaFields(
+    env.DB,
+    ideaId,
+    {
+      state: 'ready',
+      assignee_id: null,
+      claimed_at: null,
+      claim_expires_at: null,
+      claimed_via: 'manual',
+      failure_reason: reason,
+      cooldown_until: cooldownUntil,
+    },
+    now,
+  );
+  await db.audit(env.DB, auth.actor, 'idea.fail', { id: ideaId, reason, cooldown_until: cooldownUntil }, now);
+  const fresh = await ideas.getIdea(env.DB, ideaId);
+  return json({ ok: true, idea: fresh ? ideas.serializeIdea(fresh) : null });
+}
+
 async function ideaCompleteRoute(request: Request, env: Env, auth: Auth, ideaId: string): Promise<Response> {
   if (auth.kind === 'agent' && (await db.isPaused(env.DB))) {
     return fail('agents_paused', 'owner stop switch is ON: agent idea writes are blocked', 423);
@@ -1163,8 +1342,18 @@ async function ideaCompleteRoute(request: Request, env: Env, auth: Auth, ideaId:
   if (parsed.value.cooldown_until !== undefined) fields.cooldown_until = parsed.value.cooldown_until;
   await ideas.updateIdeaFields(env.DB, ideaId, fields, now);
   await db.audit(env.DB, auth.actor, 'idea.complete', { id: ideaId, state: parsed.value.state }, now);
+  let reportId: string | null = null;
+  if (row.claimed_via === 'auto') {
+    reportId = await appendIdeaReport(
+      env,
+      auth.actor,
+      `【自動着手 完了】${row.title} (idea=${ideaId}) state=${parsed.value.state} progress=${parsed.value.progress_link ?? row.progress_link ?? ''} actual=${parsed.value.actual_usage_pct ?? row.actual_usage_pct ?? ''}`,
+      `idea-auto-done:${ideaId}:${row.claimed_at || row.created_at}`,
+      now,
+    );
+  }
   const fresh = await ideas.getIdea(env.DB, ideaId);
-  return json({ ok: true, idea: fresh ? ideas.serializeIdea(fresh) : null });
+  return json({ ok: true, idea: fresh ? ideas.serializeIdea(fresh) : null, report_message_id: reportId });
 }
 
 async function ownerStatusRoute(env: Env): Promise<Response> {

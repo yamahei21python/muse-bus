@@ -28,6 +28,7 @@ export interface IdeaRow {
   cooldown_until: string | null;
   claimed_at: string | null;
   claim_expires_at: string | null;
+  claimed_via?: string | null;
   idempotency_key: string | null;
   created_at: string;
   updated_at: string;
@@ -53,6 +54,7 @@ export function serializeIdea(row: IdeaRow) {
     cooldown_until: row.cooldown_until,
     claimed_at: row.claimed_at,
     claim_expires_at: row.claim_expires_at,
+    claimed_via: row.claimed_via ?? 'manual',
     idempotency_key: row.idempotency_key,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -340,7 +342,7 @@ export async function insertIdea(db: D1Database, row: IdeaRow): Promise<void> {
 const PATCH_COLUMNS = [
   'title', 'background', 'minimal_deliverable', 'priority', 'expected_usage_pct', 'risk', 'state',
   'external_irreversible', 'auto_ok', 'assignee_id', 'progress_link', 'actual_usage_pct',
-  'failure_reason', 'cooldown_until', 'claimed_at', 'claim_expires_at',
+  'failure_reason', 'cooldown_until', 'claimed_at', 'claim_expires_at', 'claimed_via',
 ] as const;
 
 export async function updateIdeaFields(
@@ -370,7 +372,7 @@ export async function claimIdeaAtomic(
   const res = await db
     .prepare(
       `UPDATE ideas
-       SET state = 'claimed', assignee_id = ?, claimed_at = ?, claim_expires_at = ?, updated_at = ?
+       SET state = 'claimed', assignee_id = ?, claimed_at = ?, claim_expires_at = ?, claimed_via = 'manual', updated_at = ?
        WHERE id = ? AND (
          state = 'ready' OR
          (state = 'claimed' AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?)
@@ -383,4 +385,71 @@ export async function claimIdeaAtomic(
 
 export function envForIdeas(_env: Env): void {
   // marker to keep Env type linked when used only by routes
+}
+
+export async function hasActiveClaimByAgent(db: D1Database, agentId: string): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT 1 AS ok FROM ideas WHERE state = 'claimed' AND assignee_id = ? LIMIT 1")
+    .bind(agentId)
+    .first<{ ok: number }>();
+  return !!row;
+}
+
+const IDEA_VISIBLE_SQL = `(c.id IN ('general', 'decisions') OR COALESCE(c.access, 'open') = 'open'
+  OR EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.agent_id = ?))`;
+
+export async function countPendingTasksForAgent(db: D1Database, agentId: string): Promise<number> {
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM messages m
+       JOIN channels c ON c.id = m.channel_id
+       WHERE m.assignee_id = ? AND m.type = 'task' AND m.deleted_at IS NULL
+         AND COALESCE(m.task_status, 'todo') != 'done'
+         AND ${IDEA_VISIBLE_SQL} AND c.archived_at IS NULL`,
+    )
+    .bind(agentId, agentId)
+    .first<{ n: number }>();
+  return Number(row?.n ?? 0);
+}
+
+export async function countRequiredAcksForAgent(db: D1Database, agentId: string): Promise<number> {
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM messages m
+       JOIN channels c ON c.id = m.channel_id
+       LEFT JOIN acks a ON a.message_id = m.id AND a.agent_id = ?
+       WHERE m.assignee_id = ? AND m.deleted_at IS NULL AND m.sender_id != ?
+         AND m.type IN ('task', 'notify', 'approval_request')
+         AND (m.type != 'task' OR COALESCE(m.task_status, 'todo') != 'done')
+         AND COALESCE(m.reply_policy, CASE m.type WHEN 'notify' THEN 'required' WHEN 'discuss' THEN 'optional' ELSE 'required' END) = 'required'
+         AND m.superseded_by IS NULL
+         AND a.message_id IS NULL
+         AND ${IDEA_VISIBLE_SQL} AND c.archived_at IS NULL`,
+    )
+    .bind(agentId, agentId, agentId, agentId)
+    .first<{ n: number }>();
+  return Number(row?.n ?? 0);
+}
+
+export async function autoClaimIdeaAtomic(
+  db: D1Database,
+  input: { id: string; agentId: string; nowIso: string; expiresIso: string; maxExpectedPct: number },
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE ideas
+       SET state = 'claimed', assignee_id = ?, claimed_at = ?, claim_expires_at = ?,
+           claimed_via = 'auto', updated_at = ?
+       WHERE id = ? AND state = 'ready' AND auto_ok = 1 AND external_irreversible = 0
+         AND risk = 'low'
+         AND (cooldown_until IS NULL OR cooldown_until <= ?)
+         AND expected_usage_pct <= ?
+         AND NOT EXISTS (
+           SELECT 1 FROM ideas other
+           WHERE other.state = 'claimed' AND other.assignee_id = ? AND other.id != ideas.id
+         )`,
+    )
+    .bind(input.agentId, input.nowIso, input.expiresIso, input.nowIso, input.id, input.nowIso, input.maxExpectedPct, input.agentId)
+    .run();
+  return Number(res.meta?.changes ?? 0) > 0;
 }
