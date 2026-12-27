@@ -211,7 +211,7 @@ describe('voice input: mocked Web Speech API behavior', () => {
     expect(rec.continuous).toBe(true);
     expect(rec.interimResults).toBe(true);
     expect(api.getVoice().listening).toBe(true);
-    expect(els.voiceBtn.textContent).toContain('音声停止');
+    expect(els.voiceBtn.getAttribute('aria-label')).toContain('停止');
     expect(els.voiceBtn.classList.contains('listening')).toBe(true);
 
     rec.onstart();
@@ -242,7 +242,7 @@ describe('voice input: mocked Web Speech API behavior', () => {
     rec.onend();
     expect(api.getVoice().listening).toBe(false);
     expect(els.voiceStatus.textContent).toBe('音声入力: 停止中');
-    expect(els.voiceBtn.textContent).toContain('音声入力');
+    expect(els.voiceBtn.getAttribute('aria-label')).toBe('音声入力');
     expect(els.voiceBtn.classList.contains('listening')).toBe(false);
     expect(state.current).toBe('general');
   });

@@ -99,20 +99,34 @@ export function renderAppHtml(): string {
   .read.yes { border-color: #24563e; color: var(--ok); }
   .read.no { color: var(--muted); border-style: dashed; }
   .mact { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
-  #composer { border-top: 1px solid var(--line); background: var(--panel); padding: 8px 12px; }
+  #composer { border-top: 1px solid var(--line); background: var(--panel); padding: 10px 12px 8px; }
   .crow { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; align-items: center; }
-  .crow2 { display: flex; gap: 8px; align-items: flex-end; }
-  .crow2 button[type=submit] { padding: 8px 16px; background: #29405e; border-color: var(--accent); }
-  #attachBtn { padding: 8px 10px; white-space: nowrap; }
-  #voiceBtn { padding: 8px 10px; white-space: nowrap; }
-  #voiceBtn.listening { background: #3a1c1c; border-color: var(--bad); color: #ffd0d0; }
+  /* Muse-like pill composer: + left, growing text inside, mic then send on the right */
+  .composerPill { display: flex; align-items: flex-end; gap: 6px; background: #252830; border: 1px solid #363b45; border-radius: 28px; padding: 7px 8px; box-shadow: inset 0 1px 0 rgba(255,255,255,.03); transition: border-color .15s, box-shadow .15s; }
+  .composerPill:focus-within { border-color: #556274; box-shadow: 0 0 0 2px rgba(90,169,255,.12); }
+  .composerPill textarea#cBody { flex: 1; min-width: 0; min-height: 26px; max-height: 180px; padding: 8px 4px; margin: 0; border: 0; outline: none; background: transparent; color: var(--fg); font-size: 15px; line-height: 1.45; resize: none; box-shadow: none; }
+  .composerPill textarea#cBody::placeholder { color: #7d8492; opacity: .85; }
+  .composerPill textarea#cBody:disabled { opacity: .6; }
+  .pillIcon { width: 40px; height: 40px; min-width: 40px; border-radius: 50%; padding: 0; display: inline-flex; align-items: center; justify-content: center; background: transparent; border: 1px solid transparent; color: #cfd5df; font-size: 22px; line-height: 1; }
+  .pillIcon:hover { background: #343943; border-color: #444b58; }
+  .pillIcon:disabled { opacity: .45; cursor: not-allowed; }
+  .pillIcon svg { width: 22px; height: 22px; display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #attachBtn { font-weight: 400; }
+  #voiceBtn.listening { background: #3a1c1c; border-color: var(--bad); color: #ffd0d0; animation: voicePulse 1.2s infinite; }
+  @keyframes voicePulse { 0%,100% { box-shadow: 0 0 0 2px rgba(255,107,107,.18); } 50% { box-shadow: 0 0 0 5px rgba(255,107,107,.35); } }
+  #sendBtn { background: var(--accent); border-color: var(--accent); color: #0b1220; }
+  #sendBtn:hover { background: #7bb8ff; border-color: #7bb8ff; }
+  #sendBtn svg { width: 20px; height: 20px; stroke-width: 2.4; }
+  #sendBtn:disabled { opacity: .55; }
+  .composerMeta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; padding: 0 4px; }
+  .composerMeta select { width: auto; font-size: 11px; padding: 2px 5px; }
   #voiceLang { width: auto; }
   .voiceAuto { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); white-space: nowrap; cursor: pointer; }
   .voiceStatus { font-size: 11px; padding: 1px 7px; border-radius: 8px; border: 1px solid var(--line); white-space: nowrap; color: var(--muted); }
   .voiceStatus.vs-listening { border-color: var(--bad); color: var(--bad); font-weight: 600; }
   .voiceStatus.vs-idle { color: var(--muted); }
   .voiceStatus.vs-unsupported, .voiceStatus.vs-denied, .voiceStatus.vs-error { border-color: var(--warn); color: var(--warn); }
-  .voiceInterim { font-size: 12px; color: var(--accent); padding: 2px 4px; min-height: 16px; white-space: pre-wrap; word-break: break-word; }
+  .voiceInterim { font-size: 12px; color: var(--accent); padding: 4px 8px 0; white-space: pre-wrap; word-break: break-word; }
   #attachList { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
   #attachList:empty { margin-top: 0; }
   .attachItem { border: 1px solid var(--line); border-radius: 8px; padding: 2px 8px; font-size: 12px; color: var(--muted); }
@@ -128,6 +142,13 @@ export function renderAppHtml(): string {
   #cDetails summary { cursor: pointer; color: var(--muted); font-size: 12px; margin-bottom: 6px; }
   #charCount { color: var(--muted); font-size: 11px; white-space: nowrap; }
   #composerErr { color: var(--bad); font-size: 12px; min-height: 16px; margin-top: 4px; }
+  @media (max-width: 760px) {
+    #composer { padding: 8px 8px 6px; }
+    .composerPill { border-radius: 24px; padding: 5px 6px; gap: 4px; }
+    .pillIcon { width: 44px; height: 44px; min-width: 44px; }
+    .composerPill textarea#cBody { font-size: 16px; padding: 10px 4px; }
+    .composerMeta { gap: 6px; }
+  }
   #dropOverlay { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center; background: rgba(20,30,48,.82); color: var(--fg); font-size: 20px; border: 3px dashed var(--accent); pointer-events: none; }
   #dropOverlay.on { display: flex; }
   .mimg { display: block; max-width: min(480px, 100%); max-height: 360px; margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; }
@@ -315,18 +336,20 @@ export function renderAppHtml(): string {
           <span id="threadCtx" class="threadCtx"></span>
         </div>
         </details>
-        <div class="crow2">
-          <textarea id="cBody" rows="2" placeholder="本文 (Enter で送信、Shift+Enter で改行、画像は貼り付け可)"></textarea>
-          <button type="button" id="attachBtn" title="画像・PDFなどを添付 (25MBまで)">ファイル添付</button>
+        <div id="composerPill" class="composerPill">
+          <button type="button" id="attachBtn" class="pillIcon" title="画像・PDFなどを添付 (25MBまで)" aria-label="ファイル添付"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
           <input type="file" id="cFile" multiple hidden>
-          <button type="button" id="voiceBtn" title="音声入力（ブラウザ標準 Web Speech API）" aria-pressed="false">🎤 音声入力</button>
-          <select id="voiceLang" title="音声認識の言語"><option value="ja-JP" selected>日本語</option><option value="en-US">English</option></select>
-          <label class="voiceAuto" title="音声が確定して1.5秒たったら自動で投稿します（入力欄を編集すると取消）"><input type="checkbox" id="voiceAutoSend" checked> 自動投稿</label>
-          <span id="voiceStatus" class="voiceStatus vs-idle" hidden>音声入力: 待機中</span>
-          <span id="charCount">0字</span>
-          <button type="submit" id="sendBtn">送信</button>
+          <textarea id="cBody" rows="1" placeholder="メッセージを入力 (Enter で送信、Shift+Enter で改行、画像貼り付け可)"></textarea>
+          <button type="button" id="voiceBtn" class="pillIcon" title="音声入力（ブラウザ標準 Web Speech API）" aria-label="音声入力" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3M8.5 21h7"/></svg></button>
+          <button type="submit" id="sendBtn" class="pillIcon sendIcon" title="送信 (Enter)" aria-label="送信" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
         </div>
         <div id="voiceInterim" class="voiceInterim" hidden></div>
+        <div id="composerMeta" class="composerMeta">
+          <span id="voiceStatus" class="voiceStatus vs-idle" hidden>音声入力: 待機中</span>
+          <select id="voiceLang" title="音声認識の言語"><option value="ja-JP" selected>日本語</option><option value="en-US">English</option></select>
+          <label class="voiceAuto" title="音声が確定して1.5秒たったら自動で投稿します（入力欄を編集すると取消）"><input type="checkbox" id="voiceAutoSend" checked> 自動投稿</label>
+          <span id="charCount">0字</span>
+        </div>
         <div id="attachList"></div>
         <div id="composerErr"></div>
       </form>
@@ -418,18 +441,28 @@ export function renderAppHtml(): string {
   function clearDraft(){
     try { localStorage.removeItem(draftKey(state.current)); } catch (e) {}
   }
+  function updateSendVisibility(){
+    var bodyEl = $('cBody');
+    var hasInput = !!(bodyEl && (bodyEl.value || '').trim().length > 0) || !!(pendingFiles && pendingFiles.length > 0);
+    var btn = $('sendBtn');
+    if (btn) btn.hidden = !hasInput && !state.sending;
+  }
   function updateComposerMeta(){
     var el = $('cBody');
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 180) + 'px';
     $('charCount').textContent = el.value.length + '字';
+    updateSendVisibility();
   }
   function setComposerError(msg){ $('composerErr').textContent = msg || ''; }
   function setSending(on){
     state.sending = on;
     $('sendBtn').disabled = on || currentArchived();
-    $('sendBtn').textContent = on ? '送信中…' : '送信';
+    $('sendBtn').setAttribute('aria-label', on ? '送信中…' : '送信');
+    $('sendBtn').title = on ? '送信中…' : '送信 (Enter)';
+    $('sendBtn').classList.toggle('sending', !!on);
     $('attachBtn').disabled = on || currentArchived();
+    updateSendVisibility();
     renderVoiceButton();
   }
 
@@ -543,11 +576,12 @@ export function renderAppHtml(): string {
     $('cBody').disabled = archived;
     $('cBody').placeholder = archived
       ? 'アーカイブ中（閲覧のみ。復元すると投稿できます）'
-      : '本文 (Enter で送信、Shift+Enter で改行、画像は貼り付け可)';
+      : 'メッセージを入力 (Enter で送信、Shift+Enter で改行、画像貼り付け可)';
     $('sendBtn').disabled = archived || state.sending;
     $('attachBtn').disabled = archived || state.sending;
     if (archived && voice.listening) abortVoiceRecognition();
     renderVoiceButton();
+    updateSendVisibility();
   }
   $('archiveToggleBtn').onclick = async function(){
     var c = currentChannel();
@@ -1426,6 +1460,7 @@ export function renderAppHtml(): string {
         + '<button type="button" data-unattach="' + i + '">x</button></span>';
     });
     $('attachList').innerHTML = h;
+    updateSendVisibility();
     Array.prototype.forEach.call($('attachList').querySelectorAll('[data-unattach]'), function(btn){
       btn.onclick = function(){ pendingSendKey = null; var rm = pendingFiles.splice(Number(btn.getAttribute('data-unattach')), 1)[0]; if (rm && rm._thumbUrl) URL.revokeObjectURL(rm._thumbUrl); renderPendingFiles(); };
     });
@@ -1710,34 +1745,34 @@ export function renderAppHtml(): string {
     var lang = $('voiceLang');
     if (!btn) return;
     if (!voice.supported) {
-      btn.disabled = true; btn.textContent = '🎤 音声入力'; btn.classList.remove('listening');
-      btn.setAttribute('aria-pressed', 'false'); btn.title = 'このブラウザは音声入力に非対応です';
+      btn.disabled = true; btn.classList.remove('listening');
+      btn.setAttribute('aria-pressed', 'false'); btn.setAttribute('aria-label', '音声入力（非対応）'); btn.title = 'このブラウザは音声入力に非対応です';
       if (lang) lang.disabled = true;
       return;
     }
     if (voice.denied) {
-      btn.disabled = true; btn.textContent = '🎤 音声入力'; btn.classList.remove('listening');
-      btn.setAttribute('aria-pressed', 'false'); btn.title = 'マイク権限が拒否されています（ブラウザ設定で許可してください）';
+      btn.disabled = true; btn.classList.remove('listening');
+      btn.setAttribute('aria-pressed', 'false'); btn.setAttribute('aria-label', '音声入力（権限拒否）'); btn.title = 'マイク権限が拒否されています（ブラウザ設定で許可してください）';
       if (lang) lang.disabled = true;
       return;
     }
     if (lang) lang.disabled = !!voice.listening;
     if (currentArchived()) {
-      btn.disabled = true; btn.textContent = '🎤 音声入力'; btn.classList.remove('listening');
-      btn.setAttribute('aria-pressed', 'false'); btn.title = 'アーカイブ中は音声入力できません';
+      btn.disabled = true; btn.classList.remove('listening');
+      btn.setAttribute('aria-pressed', 'false'); btn.setAttribute('aria-label', '音声入力（アーカイブ中）'); btn.title = 'アーカイブ中は音声入力できません';
       if (lang) lang.disabled = true;
       return;
     }
     if (state.sending) {
-      btn.disabled = true; btn.textContent = '🎤 音声入力'; btn.classList.remove('listening');
-      btn.setAttribute('aria-pressed', 'false'); btn.title = '送信中は音声入力できません';
+      btn.disabled = true; btn.classList.remove('listening');
+      btn.setAttribute('aria-pressed', 'false'); btn.setAttribute('aria-label', '音声入力（送信中）'); btn.title = '送信中は音声入力できません';
       if (lang) lang.disabled = true;
       return;
     }
     btn.disabled = false;
     btn.classList.toggle('listening', !!voice.listening);
-    btn.textContent = voice.listening ? '⏹ 音声停止' : '🎤 音声入力';
     btn.setAttribute('aria-pressed', voice.listening ? 'true' : 'false');
+    btn.setAttribute('aria-label', voice.listening ? '音声入力を停止' : '音声入力');
     btn.title = voice.listening ? 'クリックで音声認識を停止' : 'クリックで音声入力開始（ブラウザ標準 Web Speech API）';
   }
   function appendVoiceText(text){
