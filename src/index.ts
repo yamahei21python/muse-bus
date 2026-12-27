@@ -32,6 +32,7 @@ import {
   validateTaskStatusInput,
 } from './validate';
 import { renderAppHtml } from './web';
+import { buildPeerStatusView } from './peers';
 import { buildChannelExportJson, buildChannelExportMarkdown } from './export';
 import {
   ROUTING_CHOICES,
@@ -366,6 +367,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   // --- signal / heartbeat / events ---
   if (path === '/api/signal' && method === 'GET') return signalRoute(env, auth);
   if (path === '/api/poll' && method === 'GET') return pollRoute(env, auth);
+  if (path === '/api/peers' && method === 'GET') return peersRoute(env, auth);
   if (path === '/api/routing' && method === 'GET') return routingListRoute(env, url, auth);
   if (path === '/api/heartbeat' && method === 'POST') return heartbeatRoute(request, env, auth);
   if (path === '/api/events' && method === 'GET') return eventsRoute(env, url, auth);
@@ -1636,6 +1638,18 @@ async function pollRoute(env: Env, auth: Auth): Promise<Response> {
     paused,
     server_time: now,
   });
+}
+
+async function peersRoute(env: Env, auth: Auth): Promise<Response> {
+  if (auth.kind !== 'agent') return fail('agent_only', 'peers is for agent tokens', 403);
+  const nowMs = Date.now();
+  // Aggregate tables only: agents + agent_status (no messages/cursors/approvals).
+  const [agents, statuses] = await Promise.all([db.listAgents(env.DB), db.listAgentStatuses(env.DB)]);
+  const statusMap = new Map(statuses.map((s) => [s.agent_id, s]));
+  const peers = agents
+    .map((a) => buildPeerStatusView(a, statusMap.get(a.id) ?? null, nowMs))
+    .filter((p): p is NonNullable<typeof p> => p !== null);
+  return json({ ok: true, now: new Date(nowMs).toISOString(), peers });
 }
 
 async function signalRoute(env: Env, auth: Auth): Promise<Response> {

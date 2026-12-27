@@ -8,10 +8,11 @@
 //   node hooks/muse-hook.mjs --base-url https://muse-bus.example.workers.dev \
 //     --token "$MUSE_BUS_TOKEN" --agent muse-mac --wake-cmd "$HOME/bin/wake-macmuse"
 //
-// Env fallbacks: MUSE_BUS_URL, MUSE_BUS_TOKEN, MUSE_AGENT, MUSE_WAKE_CMD, MUSE_INTERVAL, MUSE_JITTER
-// Flags: --interval 15 --jitter 3 --once --dry-run --verbose
+// Env fallbacks: MUSE_BUS_URL, MUSE_BUS_TOKEN, MUSE_AGENT, MUSE_WAKE_CMD, MUSE_INTERVAL, MUSE_JITTER,
+//   MUSE_USAGE_CMD (default: `subscription-status status`), MUSE_USAGE_INTERVAL_MIN (default 30)
+// Flags: --interval 15 --jitter 3 --once --dry-run --verbose --usage-cmd "..." --usage-interval-min 30
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 function parseArgs(argv) {
   const out = {};
@@ -42,6 +43,10 @@ const agent = String(args.agent || process.env.MUSE_AGENT || '');
 const intervalSec = Math.max(1, Number(args.interval || process.env.MUSE_INTERVAL || 15));
 const jitterSec = Math.max(0, Number(args.jitter ?? process.env.MUSE_JITTER ?? 3));
 const wakeCmd = String(args['wake-cmd'] || process.env.MUSE_WAKE_CMD || '');
+// Weekly usage source: reuse the same local `subscription-status status` path
+// that scripts/report-usage.py already parses (no new external fetch).
+const usageCmd = String(args['usage-cmd'] || process.env.MUSE_USAGE_CMD || 'subscription-status status');
+const usageIntervalMin = Math.max(1, Number(args['usage-interval-min'] || process.env.MUSE_USAGE_INTERVAL_MIN || 30));
 const once = args.once === true || args.once === 'true';
 const dryRun = args['dry-run'] === true || args['dry-run'] === 'true';
 const verbose = args.verbose === true || args.verbose === 'true';
@@ -78,6 +83,69 @@ async function httpJson(method, path, body, timeoutMs = 15000) {
     return data;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// Parse the local `subscription-status status` text (same rules as
+// scripts/report-usage.py). Returns null when usage is unavailable/unparseable.
+const MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
+function parseUsageStatus(text, now = new Date()) {
+  if (!text) return null;
+  const m = /Usage:\s*([0-9]+(?:\.[0-9]+)?)%/.exec(text);
+  if (!m) return null;
+  const usage = { weekly_used_pct: Number(m[1]), reported_at: now.toISOString() };
+  const jstYear = new Date(now.getTime() + 9 * 3600 * 1000).getUTCFullYear();
+  const rm = /Weekly limit resets\s+([A-Z][a-z]{2})\s+(\d{1,2})(?:,\s*(\d{4}))?\s+at\s+(\d{1,2}):(\d{2})\s*([AP]M)/.exec(text);
+  if (rm && MONTHS[rm[1]] !== undefined) {
+    const year = rm[3] ? Number(rm[3]) : jstYear;
+    const month = MONTHS[rm[1]];
+    const day = Number(rm[2]);
+    const hour = (Number(rm[4]) % 12) + (rm[6] === 'PM' ? 12 : 0);
+    const minute = Number(rm[5]);
+    let resetMs = Date.UTC(year, month, day, hour - 9, minute, 0, 0);
+    if (!rm[3] && resetMs < now.getTime() - 24 * 3600 * 1000) {
+      resetMs = Date.UTC(year + 1, month, day, hour - 9, minute, 0, 0);
+    }
+    if (Number.isFinite(resetMs)) usage.reset_at = new Date(resetMs).toISOString();
+  }
+  const em = /追加のトークン[:：]\s*(.+)/.exec(text);
+  if (em) {
+    const rest = em[1].trim();
+    const inner = /[（(](残り[^）)]+)[）)]/.exec(rest);
+    usage.extra_text = inner ? '追加' + inner[1] : '追加トークン: ' + rest.slice(0, 60);
+  }
+  return usage;
+}
+
+let cachedUsage = null;
+let lastUsageAttempt = 0;
+let usageAttempted = false;
+
+function currentUsage(nowMs) {
+  if (!usageCmd) return null;
+  if (usageAttempted && nowMs - lastUsageAttempt < usageIntervalMin * 60 * 1000) {
+    return cachedUsage;
+  }
+  usageAttempted = true;
+  lastUsageAttempt = nowMs;
+  try {
+    const res = spawnSync('/bin/sh', ['-c', usageCmd], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (!res || res.status !== 0) {
+      if (verbose) log('usage: command unavailable; heartbeat without usage');
+      cachedUsage = null;
+      return null;
+    }
+    cachedUsage = parseUsageStatus(res.stdout || '', new Date(nowMs));
+    if (!cachedUsage && verbose) log('usage: could not parse subscription-status output');
+    return cachedUsage;
+  } catch (err) {
+    if (verbose) log(`usage: failed (${err.message}); heartbeat without usage`);
+    cachedUsage = null;
+    return null;
   }
 }
 
@@ -167,11 +235,14 @@ async function pollOnce() {
 
   if (!dryRun) {
     try {
-      await httpJson('POST', '/api/heartbeat', {
+      const hbBody = {
         last_success_at: new Date(now).toISOString(),
         next_planned_at: nextPlannedAt,
         interval_ms: Math.round(intervalSec * 1000),
-      });
+      };
+      const usage = currentUsage(now);
+      if (usage) hbBody.usage = usage;
+      await httpJson('POST', '/api/heartbeat', hbBody);
     } catch (err) {
       log(`heartbeat failed: ${err.message}`);
     }

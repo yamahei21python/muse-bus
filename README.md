@@ -174,6 +174,7 @@ node hooks/muse-hook.mjs \
 | GET | `/api/routing?limit=` | any | shadow判定一覧 + 集計（一致率はfallbackでない単独担当判定のみが分母） |
 | GET | `/api/signal` | agent | 未読件数・最高優先度・必須 ack・更新イベント数・変更検知 `key`・paused |
 | GET | `/api/poll` | agent | 二段構えpoll第1段: 自分の `version` + paused のみ（1行読み）。書き込み経路が関係agentのversionを+1するので、変化時だけ `/api/signal` を取る。生存報告も合流（60秒間引き） |
+| GET | `/api/peers` | agent | 限定peer status（agent id / alive・silent・unknown / 最終成功 / 次回予定 / 週間残り% / リセット時刻 / usage stale）。承認待ち・カーソル・本文・タスク・トークンは返さない。`agents` + `agent_status` 集約行のみ読み（約2N+1行、N=agent数） |
 | POST | `/api/heartbeat` | agent | `{last_success_at?, next_planned_at?, interval_ms?}` |
 | GET | `/api/events` | agent | 自分の送信メッセージへの ack/task/promote 更新（未読イベント + メッセージ本体） |
 | POST | `/api/events/seen` | agent | `{last_seq}` イベントカーソル前進（前進のみ） |
