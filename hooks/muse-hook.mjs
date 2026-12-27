@@ -152,9 +152,48 @@ function currentUsage(nowMs) {
 let lastWokeKey = null;
 let wakeInFlight = false;
 let pendingWakeSignal = null;
+let pendingDebounceTimer = null;
+let latestSignal = null;
 let stopping = false;
 
-function runWake(signal) {
+function clampDebounceMs(raw) {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return 75000;
+  return Math.min(90000, Math.max(60000, Math.round(n)));
+}
+
+async function recordWake(signal, reason) {
+  if (dryRun || !signal || !signal.wake) return;
+  const wake = signal.wake;
+  const reasons = Array.isArray(wake.reasons) ? wake.reasons : [];
+  const first = reasons[0] || {};
+  try {
+    await httpJson('POST', '/api/wake', {
+      reason: reason || (reasons.map((r) => r.reason).join(',') || first.reason || 'wake'),
+      message_id: first.message_id || null,
+      message_seq: typeof wake.max_seq === 'number' ? wake.max_seq : (typeof first.message_seq === 'number' ? first.message_seq : null),
+      signal_key: String(signal.key || ''),
+      reasons,
+      details: {
+        unread: signal.unread ?? 0,
+        required_acks: signal.required_acks ?? 0,
+        updates: signal.updates ?? 0,
+        immediate: !!wake.immediate,
+      },
+    });
+  } catch (err) {
+    if (verbose) log(`wake log failed: ${err.message}`);
+  }
+}
+
+function clearDebounce() {
+  if (pendingDebounceTimer) {
+    clearTimeout(pendingDebounceTimer);
+    pendingDebounceTimer = null;
+  }
+}
+
+function runWake(signal, wakeReason) {
   if (!wakeCmd) {
     log('signal changed but --wake-cmd is not configured; skipping wake');
     lastWokeKey = signal.key;
@@ -174,11 +213,13 @@ function runWake(signal) {
     MUSE_BUS_TOKEN: token,
     MUSE_SIGNAL: JSON.stringify(signal),
     MUSE_SIGNAL_KEY: String(signal.key || ''),
+    MUSE_WAKE_REASONS: JSON.stringify((signal.wake && signal.wake.reasons) || []),
     MUSE_UNREAD: String(signal.unread ?? 0),
     MUSE_REQUIRED_ACKS: String(signal.required_acks ?? 0),
     MUSE_UPDATES: String(signal.updates ?? 0),
     MUSE_HIGHEST_PRIORITY: String(signal.highest_priority ?? ''),
   };
+  const logPromise = recordWake(signal, wakeReason);
   return new Promise((resolve) => {
     let settled = false;
     const finish = (msg) => {
@@ -188,11 +229,13 @@ function runWake(signal) {
       if (msg) log(msg);
       const next = pendingWakeSignal;
       pendingWakeSignal = null;
-      if (next && !stopping && next.key !== lastWokeKey) {
-        resolve(runWake(next));
-      } else {
-        resolve();
-      }
+      Promise.resolve(logPromise).finally(() => {
+        if (next && !stopping && next.key !== lastWokeKey) {
+          resolve(runWake(next));
+        } else {
+          resolve();
+        }
+      });
     };
     const child = spawn('/bin/sh', ['-c', wakeCmd], { env, stdio: 'inherit' });
     child.on('error', (err) => finish(`wake spawn error: ${err.message}`));
@@ -200,18 +243,57 @@ function runWake(signal) {
   });
 }
 
-function maybeWake(signal) {
+function maybeWake(signal, opts = {}) {
   if (signal.paused) {
+    clearDebounce();
     if (verbose) log('paused: skip wake');
     return Promise.resolve();
   }
+  const isV2 = Number(signal.api_version || 0) >= 2 && signal.wake && typeof signal.wake === 'object';
+  if (isV2) {
+    const wake = signal.wake;
+    latestSignal = signal;
+    if (!wake.should_wake) {
+      clearDebounce();
+      if (lastWokeKey !== signal.key) lastWokeKey = signal.key;
+      return Promise.resolve();
+    }
+    if (wake.immediate || opts.immediate) {
+      clearDebounce();
+      const reason = wake.immediate ? 'immediate' : (opts.immediate ? 'once' : 'wake');
+      if (signal.key === lastWokeKey && !wakeInFlight) return Promise.resolve();
+      return runWake(signal, reason);
+    }
+    if (signal.key === lastWokeKey && !pendingDebounceTimer) return Promise.resolve();
+    if (pendingDebounceTimer) return Promise.resolve(); // coalesce burst; keep first timer
+    const ms = clampDebounceMs(wake.debounce_ms);
+    if (verbose) log(`debounce wake ${ms}ms reasons=${(wake.reasons || []).length}`);
+    pendingDebounceTimer = setTimeout(async () => {
+      pendingDebounceTimer = null;
+      const s = latestSignal;
+      if (!s || stopping) return;
+      try {
+        const fresh = await httpJson('GET', '/api/signal');
+        if (fresh.wake && fresh.wake.should_wake) {
+          if (fresh.wake.immediate) runWake(fresh, 'debounced->immediate');
+          else runWake(fresh, 'debounced');
+        } else {
+          lastWokeKey = fresh.key;
+        }
+      } catch (err) {
+        runWake(s, 'debounced-fallback');
+      }
+    }, ms);
+    return Promise.resolve();
+  }
+  // Legacy contract (no api_version): original wake on any key change.
   const interesting = Number(signal.unread || 0) > 0 || Number(signal.required_acks || 0) > 0 || Number(signal.updates || 0) > 0;
   if (!interesting) {
     if (lastWokeKey !== signal.key) lastWokeKey = signal.key;
     return Promise.resolve();
   }
   if (signal.key === lastWokeKey) return Promise.resolve();
-  return runWake(signal);
+  return runWake(signal, 'legacy');
 }
 
 function nextSleepMs() {
@@ -256,7 +338,7 @@ async function pollOnce() {
     return { ok: true, sleepMs, signal };
   }
 
-  const wakePromise = maybeWake(signal);
+  const wakePromise = maybeWake(signal, { immediate: once });
   if (once) await wakePromise;
   return { ok: true, sleepMs, signal };
 }
@@ -272,8 +354,8 @@ async function main() {
   }
   if (!dryRun && !wakeCmd) log('warning: --wake-cmd not set; signal will be polled but no agent is woken');
 
-  process.on('SIGINT', () => { stopping = true; log('SIGINT: exit'); process.exit(0); });
-  process.on('SIGTERM', () => { stopping = true; log('SIGTERM: exit'); process.exit(0); });
+  process.on('SIGINT', () => { stopping = true; clearDebounce(); log('SIGINT: exit'); process.exit(0); });
+  process.on('SIGTERM', () => { stopping = true; clearDebounce(); log('SIGTERM: exit'); process.exit(0); });
 
   log(`start base=${baseUrl} agent=${agent} interval=${intervalSec}s jitter=${jitterSec}s wake=${wakeCmd ? 'yes' : 'no'}${once ? ' once' : ''}${dryRun ? ' dry-run' : ''}`);
 

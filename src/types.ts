@@ -5,6 +5,14 @@ export interface Env {
   OWNER_TOKEN?: string;
   MAX_AUTONOMOUS_TURNS?: string;
   DECISION_WRITER?: string;
+  WAKE_DEBOUNCE_MS?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string;
+  OWNER_NOTIFY_WEBHOOK?: string;
+  RETENTION_DAYS?: string;
+  CAPACITY_WARN_MESSAGES?: string;
+  CAPACITY_WARN_ARTIFACT_BYTES?: string;
 }
 
 export interface AgentRow {
@@ -54,6 +62,15 @@ export interface MessageRow {
   approval_decided_by: string | null;
   approval_decided_at: string | null;
   approval_note: string | null;
+  ask_status?: 'pending' | 'answered' | null;
+  ask_answer?: string | null;
+  ask_answer_key?: string | null;
+  ask_answered_by?: string | null;
+  ask_answered_at?: string | null;
+  reply_policy?: 'required' | 'optional' | 'none' | null;
+  superseded_by?: string | null;
+  pinned_at?: string | null;
+  pinned_by?: string | null;
   idempotency_key: string;
   meta: string;
   created_at: string;
@@ -65,6 +82,7 @@ export interface AckRow {
   agent_id: string;
   state: 'working' | 'cant' | 'no_reply';
   note: string;
+  dispatch_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -115,6 +133,7 @@ export interface AgentEventRow {
   agent_id: string;
   message_id: string;
   reason: string;
+  importance?: string;
   created_at: string;
 }
 
@@ -133,4 +152,76 @@ export interface RoutingDecisionRow {
   context_from_seq: number | null;
   context_to_seq: number | null;
   created_at: string;
+}
+
+export interface MessageClaimRow {
+  message_id: string;
+  agent_id: string;
+  claim_token: string;
+  claimed_at: string;
+  expires_at: string;
+  idempotency_key: string | null;
+}
+
+export interface WakeLogRow {
+  seq: number;
+  agent_id: string;
+  reason: string;
+  message_id: string | null;
+  message_seq: number | null;
+  signal_key: string | null;
+  details: string;
+  at: string;
+}
+
+export interface PushSubscriptionRow {
+  id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  revoked_at: string | null;
+}
+
+export interface OwnerNotificationStateRow {
+  item_key: string;
+  kind: string;
+  channel: string | null;
+  notified_at: string;
+  delivery: string;
+}
+
+export interface AgentResolutionRow {
+  agent_id: string;
+  item_key: string;
+  resolved_by: string;
+  note: string;
+  resolved_at: string;
+}
+
+export type DispatchStatus = 'active' | 'settled' | 'ended' | 'destroyed' | 'stale';
+
+export interface TaskDispatchRow {
+  dispatch_id: string;
+  message_id: string;
+  agent_id: string;
+  status: DispatchStatus;
+  termination: 'settled' | 'ended' | 'destroyed' | null;
+  outcome: 'succeeded' | 'failed' | 'blocked' | null;
+  created_at: string;
+  updated_at: string;
+  ended_at: string | null;
+  idempotency_key: string | null;
+}
+
+export interface MessageResolutionRow {
+  item_key: string;
+  message_id: string;
+  kind: string;
+  resolved_by: string;
+  note: string;
+  resolved_at: string;
+  idempotency_key: string | null;
 }
