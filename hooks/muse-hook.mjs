@@ -1,6 +1,9 @@
 #!/usr/bin/env node
-// muse-bus hook: polls GET /api/signal every ~15s (with jitter), reports heartbeat,
-// and runs --wake-cmd only when the signal changes and there is something to do.
+// muse-bus hook: two-stage poll. Stage 1 GET /api/poll (~15s with jitter, one
+// version row), stage 2 GET /api/signal only when the version changed or the
+// signal's next_escalation_at deadline arrives. Heartbeats are throttled to
+// once per --heartbeat-interval (default 60s). Falls back to legacy
+// GET /api/signal polling when /api/poll is unavailable (old servers).
 //
 // Zero dependencies. Node >= 18 (global fetch).
 //
@@ -9,8 +12,10 @@
 //     --token "$MUSE_BUS_TOKEN" --agent muse-mac --wake-cmd "$HOME/bin/wake-macmuse"
 //
 // Env fallbacks: MUSE_BUS_URL, MUSE_BUS_TOKEN, MUSE_AGENT, MUSE_WAKE_CMD, MUSE_INTERVAL, MUSE_JITTER,
-//   MUSE_USAGE_CMD (default: `subscription-status status`), MUSE_USAGE_INTERVAL_MIN (default 30)
-// Flags: --interval 15 --jitter 3 --once --dry-run --verbose --usage-cmd "..." --usage-interval-min 30
+//   MUSE_HEARTBEAT_INTERVAL (default 60), MUSE_USAGE_CMD (default: `subscription-status status`),
+//   MUSE_USAGE_INTERVAL_MIN (default 30)
+// Flags: --interval 15 --jitter 3 --heartbeat-interval 60 --once --dry-run --verbose
+//   --usage-cmd "..." --usage-interval-min 30
 
 import { spawn, spawnSync } from 'node:child_process';
 import { evaluateAutoStartTriggers, decideAutoStart } from './autostart.mjs';
@@ -48,6 +53,8 @@ const wakeCmd = String(args['wake-cmd'] || process.env.MUSE_WAKE_CMD || '');
 // that scripts/report-usage.py already parses (no new external fetch).
 const usageCmd = String(args['usage-cmd'] || process.env.MUSE_USAGE_CMD || 'subscription-status status');
 const usageIntervalMin = Math.max(1, Number(args['usage-interval-min'] || process.env.MUSE_USAGE_INTERVAL_MIN || 30));
+// Heartbeat writes are throttled (default 60s) while polling stays ~15s.
+const heartbeatIntervalSec = Math.max(1, Number(args['heartbeat-interval'] || process.env.MUSE_HEARTBEAT_INTERVAL || 60));
 // Phase C2 automatic start: disable with MUSE_AUTO_START=0/off or --no-auto-start.
 const autoStartDisabled =
   args['no-auto-start'] === true ||
@@ -156,6 +163,10 @@ function currentUsage(nowMs) {
 }
 
 let lastWokeKey = null;
+let lastVersion = null;
+let nextEscalationMs = 0;
+let legacyMode = false;
+let lastHeartbeatAt = 0;
 let wakeInFlight = false;
 let pendingWakeSignal = null;
 let pendingDebounceTimer = null;
@@ -354,47 +365,112 @@ function nextSleepMs() {
   return base + jitter;
 }
 
-async function pollOnce() {
-  let signal;
+function parseFutureMs(raw) {
+  if (typeof raw !== 'string' || !raw) return 0;
+  const t = Date.parse(raw);
+  return Number.isFinite(t) ? t : 0;
+}
+
+function dueForHeartbeat(now) {
+  if (once) return true;
+  return !lastHeartbeatAt || now - lastHeartbeatAt >= heartbeatIntervalSec * 1000;
+}
+
+async function sendHeartbeat(now, sleepMs, usage) {
+  const hbMs = heartbeatIntervalSec * 1000;
+  // Allow the next heartbeat cadence plus one poll interval before silent-death
+  // grace starts, so throttled heartbeats never look like a dead agent.
+  const nextPlannedAt = new Date(now + hbMs + sleepMs).toISOString();
   try {
-    signal = await httpJson('GET', '/api/signal');
+    const hbBody = {
+      last_success_at: new Date(now).toISOString(),
+      next_planned_at: nextPlannedAt,
+      interval_ms: Math.round(hbMs),
+    };
+    if (usage) hbBody.usage = usage;
+    await httpJson('POST', '/api/heartbeat', hbBody);
+    lastHeartbeatAt = now;
   } catch (err) {
-    log(`poll failed: ${err.message}`);
-    return { ok: false };
+    log(`heartbeat failed: ${err.message}`);
+  }
+}
+
+async function pollOnce() {
+  const startedAt = Date.now();
+  let poll = null;
+  if (!legacyMode) {
+    try {
+      poll = await httpJson('GET', '/api/poll');
+    } catch (err) {
+      if (err.status === 404) {
+        legacyMode = true;
+        if (verbose) log('poll endpoint unavailable; falling back to legacy /api/signal polling');
+      } else {
+        log(`poll failed: ${err.message}`);
+        return { ok: false };
+      }
+    }
+  }
+
+  let signal = null;
+  if (!legacyMode) {
+    const version = Number(poll && poll.version !== undefined ? poll.version : 0);
+    const escalationDue = nextEscalationMs > 0 && startedAt >= nextEscalationMs;
+    const versionChanged = lastVersion === null || version !== lastVersion;
+    if (versionChanged || escalationDue) {
+      try {
+        signal = await httpJson('GET', '/api/signal');
+        lastVersion = version;
+        const nextEsc = parseFutureMs(signal && signal.next_escalation_at);
+        nextEscalationMs = nextEsc > Date.now() ? nextEsc : 0;
+      } catch (err) {
+        log(`signal failed: ${err.message}`);
+        return { ok: false };
+      }
+    }
+  } else {
+    try {
+      signal = await httpJson('GET', '/api/signal');
+    } catch (err) {
+      log(`poll failed: ${err.message}`);
+      return { ok: false };
+    }
   }
 
   const now = Date.now();
   const sleepMs = nextSleepMs();
-  const nextPlannedAt = new Date(now + sleepMs).toISOString();
-
   const usage = dryRun ? null : currentUsage(now);
-  if (!dryRun) {
-    try {
-      const hbBody = {
-        last_success_at: new Date(now).toISOString(),
-        next_planned_at: nextPlannedAt,
-        interval_ms: Math.round(intervalSec * 1000),
-      };
-      if (usage) hbBody.usage = usage;
-      await httpJson('POST', '/api/heartbeat', hbBody);
-    } catch (err) {
-      log(`heartbeat failed: ${err.message}`);
+  if (!dryRun && dueForHeartbeat(now)) await sendHeartbeat(now, sleepMs, usage);
+
+  if (signal) {
+    latestSignal = signal;
+    if (verbose || once || dryRun) {
+      log(`signal unread=${signal.unread ?? 0} required_acks=${signal.required_acks ?? 0} updates=${signal.updates ?? 0} highest=${signal.highest_priority ?? 'null'} paused=${!!signal.paused} key=${String(signal.key || '').slice(0, 12)}`);
     }
+  } else if (verbose) {
+    log(`poll version=${lastVersion} next_escalation=${nextEscalationMs ? new Date(nextEscalationMs).toISOString() : '-'}`);
   }
 
-  if (verbose || once || dryRun) {
-    log(`signal unread=${signal.unread ?? 0} required_acks=${signal.required_acks ?? 0} updates=${signal.updates ?? 0} highest=${signal.highest_priority ?? 'null'} paused=${!!signal.paused} key=${String(signal.key || '').slice(0, 12)}`);
-  }
   if (dryRun) {
+    if (!signal) {
+      try { signal = await httpJson('GET', '/api/signal'); } catch { signal = latestSignal; }
+    }
     console.log(JSON.stringify(signal, null, 2));
     return { ok: true, sleepMs, signal };
   }
 
-  const autoPromise = maybeAutoStart(signal, usage, now);
-  const wakePromise = maybeWake(signal, { immediate: once });
-  if (once) await Promise.all([wakePromise, autoPromise]);
-  else autoPromise.catch(() => {});
-  return { ok: true, sleepMs, signal };
+  if (signal) {
+    const autoPromise = maybeAutoStart(signal, usage, now);
+    const wakePromise = maybeWake(signal, { immediate: once });
+    if (once) await Promise.all([wakePromise, autoPromise]);
+    else autoPromise.catch(() => {});
+    return { ok: true, sleepMs, signal };
+  }
+
+  // No signal fetch this loop: keep the 10-minute auto-start cadence alive
+  // using the last signal snapshot (version changes refetch it anyway).
+  if (!once && latestSignal) maybeAutoStart(latestSignal, usage, now).catch(() => {});
+  return { ok: true, sleepMs, signal: null };
 }
 
 async function main() {
@@ -411,7 +487,7 @@ async function main() {
   process.on('SIGINT', () => { stopping = true; clearDebounce(); log('SIGINT: exit'); process.exit(0); });
   process.on('SIGTERM', () => { stopping = true; clearDebounce(); log('SIGTERM: exit'); process.exit(0); });
 
-  log(`start base=${baseUrl} agent=${agent} interval=${intervalSec}s jitter=${jitterSec}s wake=${wakeCmd ? 'yes' : 'no'}${once ? ' once' : ''}${dryRun ? ' dry-run' : ''}`);
+  log(`start base=${baseUrl} agent=${agent} interval=${intervalSec}s jitter=${jitterSec}s heartbeat=${heartbeatIntervalSec}s wake=${wakeCmd ? 'yes' : 'no'}${once ? ' once' : ''}${dryRun ? ' dry-run' : ''}`);
 
   if (once) {
     const r = await pollOnce();
@@ -420,7 +496,12 @@ async function main() {
 
   while (!stopping) {
     const r = await pollOnce();
-    const wait = r.ok ? r.sleepMs : Math.min(60000, Math.max(2000, intervalSec * 1000 * 2));
+    let wait = r.ok ? r.sleepMs : Math.min(60000, Math.max(2000, intervalSec * 1000 * 2));
+    if (r.ok && nextEscalationMs > 0) {
+      const until = nextEscalationMs - Date.now();
+      if (until <= 0) wait = 250;
+      else if (until < wait) wait = Math.max(250, until + 50);
+    }
     await sleep(wait);
   }
 }

@@ -220,10 +220,45 @@ function canManageTaskDispatch(auth: Auth, msg: MessageRow): boolean {
   return auth.kind === 'owner' || (auth.kind === 'agent' && msg.assignee_id === auth.actor);
 }
 
+// Paths that are POSTs but do not change owner-visible bus state; skipping the
+// version bump keeps high-frequency heartbeats/read markers from forcing UI
+// refreshes (UI still refreshes at the 60s safety interval).
+const BUS_VERSION_SKIP_PATHS = new Set([
+  '/api/heartbeat',
+  '/api/events/seen',
+  '/api/wake',
+  '/api/owner/login',
+  '/api/owner/logout',
+  '/api/notifications/scan',
+  '/api/notifications/test',
+  '/api/push/subscribe',
+  '/api/push/unsubscribe',
+]);
+
+function shouldBumpBusVersion(path: string): boolean {
+  return !BUS_VERSION_SKIP_PATHS.has(path);
+}
+
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     try {
-      return await route(request, env);
+      db.configureControlTowerCache(env.SNAPSHOT_CACHE_MS);
+      const method = request.method.toUpperCase();
+      const mutating = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+      // Invalidate before the handler too so bulk cleanup / notify scans read fresh data.
+      if (mutating) db.invalidateControlTowerCache();
+      const response = await route(request, env);
+      if (mutating) {
+        db.invalidateControlTowerCache();
+        if (response.ok && shouldBumpBusVersion(new URL(request.url).pathname)) {
+          try {
+            await db.bumpBusVersion(env.DB, db.nowIso());
+          } catch (err) {
+            console.error('bus version bump failed', err instanceof Error ? err.message : String(err));
+          }
+        }
+      }
+      return response;
     } catch (err) {
       console.error('unhandled error', err instanceof Error ? err.stack ?? err.message : String(err));
       const msg = err instanceof Error ? err.message : String(err);
@@ -384,6 +419,10 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
     return routingControlGetRoute(env);
   }
+  if (path === '/api/status/version' && method === 'GET') {
+    if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
+    return json({ ok: true, version: await db.getBusVersion(env.DB), server_time: db.nowIso() });
+  }
   if (path === '/api/status' && method === 'GET') {
     if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
     return ownerStatusRoute(env);
@@ -454,7 +493,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   if (path === '/api/notifications/scan' && method === 'POST') {
     if (auth.kind !== 'owner') return fail('owner_only', 'owner auth required', 403);
-    const res = await notify.maybeNotifyOwner(env, Date.now());
+    const res = await notify.maybeNotifyOwner(env, Date.now(), { force: true });
     return json({ ok: true, ...res });
   }
   if (path === '/api/notifications/test' && method === 'POST') {
@@ -1468,6 +1507,7 @@ async function ownerStatusRoute(env: Env): Promise<Response> {
     ok: true,
     paused,
     routing_enabled: routingEnabled,
+    bus_version: await db.getBusVersion(env.DB),
     now: new Date(nowMs).toISOString(),
     agents: agentViews,
     channels,
@@ -1544,7 +1584,7 @@ async function listMessagesRoute(env: Env, url: URL, auth: Auth): Promise<Respon
       const denied = await messageChannelAccessError(env, auth, root.channel_id);
       if (denied) return denied;
     }
-    const rows = await db.listMessages(env.DB, { threadRoot: thread, limit: 200 });
+    const rows = await db.listMessages(env.DB, { threadRoot: thread, afterSeq, limit: 200 });
     return json({ ok: true, messages: await withAcks(env, rows), thread: thread });
   }
 
@@ -3517,6 +3557,7 @@ async function signalRoute(env: Env, auth: Auth): Promise<Response> {
     update_items: updateItems,
     channels: snapshot.channels,
     items: snapshot.items,
+    next_escalation_at: snapshot.next_escalation_at,
     wake,
     key,
     routing_enabled: routingEnabled,

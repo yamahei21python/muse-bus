@@ -137,20 +137,65 @@ export async function deliverOwnerNotification(
   return result;
 }
 
+function intervalMs(raw: string | undefined, fallback: number): number {
+  const n = raw === undefined || raw === null ? NaN : Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(1000, Math.min(15 * 60 * 1000, Math.round(n)));
+}
+
+// Cron runs every minute, but a full snapshot scan is only allowed after the
+// cheap gate says it is due: at least OWNER_NOTIFY_MIN_INTERVAL_MS (default
+// 5min) between scans, and when the bus version did not change, at least
+// OWNER_NOTIFY_IDLE_INTERVAL_MS (default 15min) for time-based items
+// (expired asks / stale working / agent_stale).
 export async function maybeNotifyOwner(
   env: Env,
   nowMs: number,
-  opts: { includeExisting?: boolean } = {},
+  opts: { includeExisting?: boolean; force?: boolean } = {},
 ): Promise<{
   configured: boolean;
   candidates: number;
   sent: number;
   results: Array<{ item_key: string; kind: string; delivery: Record<string, unknown> }>;
+  skipped?: boolean;
+  reason?: string;
 }> {
   if (!deliveryConfigured(env)) {
     return { configured: false, candidates: 0, sent: 0, results: [] };
   }
+  db.configureControlTowerCache(env.SNAPSHOT_CACHE_MS);
+  const minMs = intervalMs(env.OWNER_NOTIFY_MIN_INTERVAL_MS, 5 * 60 * 1000);
+  const idleMs = Math.max(minMs, intervalMs(env.OWNER_NOTIFY_IDLE_INTERVAL_MS, 15 * 60 * 1000));
+  const version = await db.getBusVersion(env.DB);
+  const gateRaw = await db.getSetting(env.DB, 'owner_notify_gate');
+  let gateAt: number | null = null;
+  let gateVersion: number | null = null;
+  if (gateRaw) {
+    try {
+      const parsed = JSON.parse(gateRaw) as { at?: unknown; version?: unknown };
+      if (typeof parsed.at === 'number' && Number.isFinite(parsed.at)) gateAt = parsed.at;
+      if (typeof parsed.version === 'number' && Number.isFinite(parsed.version)) gateVersion = parsed.version;
+    } catch {
+      gateAt = null;
+      gateVersion = null;
+    }
+  }
+  if (!opts.force && gateAt !== null) {
+    const elapsed = nowMs - gateAt;
+    if (elapsed >= 0 && elapsed < minMs) {
+      return { configured: true, candidates: 0, sent: 0, results: [], skipped: true, reason: 'interval' };
+    }
+    if (elapsed >= 0 && elapsed < idleMs && gateVersion === version) {
+      return { configured: true, candidates: 0, sent: 0, results: [], skipped: true, reason: 'unchanged' };
+    }
+  }
   const snapshot = await db.getControlTowerSnapshot(env.DB, nowMs);
+  await db.setSetting(
+    env.DB,
+    'owner_notify_gate',
+    JSON.stringify({ at: nowMs, version }),
+    new Date(nowMs).toISOString(),
+  );
   const candidates = collectOwnerNotificationCandidates(snapshot);
   const notified = opts.includeExisting ? new Set<string>() : await db.listNotifiedOwnerKeys(env.DB);
   const pending = candidates.filter((c) => !notified.has(c.item_key));
