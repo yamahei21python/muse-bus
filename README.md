@@ -261,7 +261,7 @@ P0 管制塔の上に、実運用で必要な契約・claim・起床制御・CLI
 - 一覧/取得のtask messageは `blocked_by`（ID配列）と `blocked`（boolean）を返す。`GET /api/needs-you` の `waiting` に `wait_type:'task_dependency'`、`blocked_by`、`waiting_on_tasks:[{id,title,status}]`、detail（blocker ID/status/title）を返す。手動 `/api/needs/resolve` では解除不可（400 `task_dependency`）。
 - Web UI: taskカードに依存先と `DEPENDENCY WAIT`（Waiting理由: どのtask待ちか）を表示。Waitingペインは「依存task待ち」カードとして待ちtask ID/status/titleを表示し、手動resolveボタンは出さない。
 - migration: `0015_task_dag.sql`（`messages.blocked_by` JSON / `messages.blocked` flag / partial index追加のみ）。schema.sql同期。`preflight` で未適用を検出。
-- D1行読み取り概算: poll/signalは**追加クエリ0**（既存クエリに `blocked=0` 条件を追加、行数は同数以下）。通常のmessages一覧/取得は既存 `SELECT *` に列が増えるだけで行数不変。status snapshotはblocked taskがある時だけblocker詳細の追加クエリ1回（blocker数行、15秒cache内で共有）。task作成/依存更新はblocker検証で blocker件数行+循環到達行、完了時のunblockはblocked task（partial index `idx_messages_blocked`）と依存先行のみ（いずれもon-demand）。
+- D1行読み取り概算: poll/signalは**追加クエリ0**（既存クエリに `blocked=0` 条件を追加、行数は同数以下）。通常のmessages一覧/取得は既存 `SELECT *` に列が増えるだけで行数不変。status snapshotはblocked taskがある時だけblocker詳細の追加クエリ1回（blocker数行、snapshot cache内で共有）。task作成/依存更新はblocker検証で blocker件数行+循環到達行、完了時のunblockはblocked task（partial index `idx_messages_blocked`）と依存先行のみ（いずれもon-demand）。
 - テスト: `test/task-dag.test.ts`（Waiting/no-wake/no-dispatch・解除・複数依存・既done作成・循環/自己/欠損/非task拒否・権限・gate分離・UIマーカー）。
 
 ## Phase D: ルーティング実運用＋agent向け状態API
@@ -497,7 +497,7 @@ D1無料枠（行読み取り500万行/日）対策。定期経路を「安いve
 
 | 経路 | 変更前 | 変更後 |
 |---|---|---|
-| Web UI `/api/status`（5秒自動更新） | 5秒ごと全件、1回約2,100〜2,600行 → タブ1枚 約150万〜190万行/時 | 5秒は `GET /api/status/version`（1〜2行）のみ。version変化時のみ `/api/status`、無変化なら60秒安全網で1回。server snapshot cache（既定15秒）で複数タブ/端末の同時取得を1回に集約。`/api/status` 実測: 合成720旧メッセージ＋進行中20件で **63行**（本番相当でも概ね100〜300行）。無変化時の目安: version確認 約1,400行/時 + status 60回/時×100〜300行 ≒ **7,000〜20,000行/時/タブ** |
+| Web UI `/api/status`（5秒自動更新） | 5秒ごと全件、1回約2,100〜2,600行 → タブ1枚 約150万〜190万行/時 | 5秒は `GET /api/status/version`（1〜2行）のみ。version変化時のみ `/api/status`、無変化なら60秒安全網で1回。server snapshot cache（既定60秒、working inventory含む）で複数タブ/端末の同時取得を1回に集約。`/api/status` 実測: 合成720旧メッセージ＋進行中20件で **63行**（本番相当でも概ね100〜300行）。無変化時の目安: version確認 約1,400行/時 + status 60回/時×100〜300行 ≒ **7,000〜20,000行/時/タブ** |
 | Web UI safetyPoll（通常フィード） | 10秒ごと `after_seq` 差分（元から軽い） | 同じ差分取得。非表示タブは停止、復帰時に即時取得 |
 | Web UI safetyPoll（スレッド表示） | 10秒ごとスレッド全件再取得 → 最大約14万行/時 | `after_seq` 差分取得（`thread=<root>&after_seq=<last_seq>`）。新着0件なら root/権限確認＋0メッセージ行 ≒ 数百〜数千行/時。WS pushは維持 |
 | repo hook `/api/signal` | 15秒ごと常時、1体 日次115万〜173万行＋heartbeat毎回 | `/api/poll`（1行）15秒 + version変化時のみ signal + heartbeat 60秒。無変化時 日次 約6,000行/体（poll）＋heartbeat書込1,440回/日（従来5,760回/日） |
@@ -509,12 +509,12 @@ D1無料枠（行読み取り500万行/日）対策。定期経路を「安いve
 
 - `migrations/0013_d1_read_reduction.sql`（追加のみ）: `acks(state, updated_at)`、pending approval / pending ask / owner discuss / open task / waiting(meta JSON) / doing task / sender seq の部分index、`bus_version` 1行テーブル。`schema.sql` 同期済み。
 - `getControlTowerSnapshot`: 候補を4本の部分indexクエリへ分割（全件OR走査を廃止）、ownerRepliesはowner宛discussのrootに限定、waitRowsは `json_extract` で待機metaのみに限定（従来の500件走査を廃止）、in-progress件数はdoing task + working ackのindex範囲読み、未読はowner cursor以降のみ、最終発言はchannelごとのindex max。
-- snapshot cache: `getControlTowerSnapshot` の結果をメモリ（isolate内）に既定15秒キャッシュ（`SNAPSHOT_CACHE_MS` で0〜60秒に調整可）。成功した状態変更APIは `bus_version` を進め、同一isolateは即時無効化。別isolateも次回取得時にversion照合（1行読み）で不一致なら再構築する。**鮮度上限: 書き込み起因は次回status取得時（version照合1行）、時刻依存（agent_stale等）はcache TTL 15秒、UIはversion確認5秒＋最大間隔60秒の安全網。**
+- snapshot cache: `getControlTowerSnapshot` と `getWorkingInventory` の結果をメモリ（isolate内）に既定60秒キャッシュ（`SNAPSHOT_CACHE_MS` で0〜60秒に調整可）。成功した状態変更APIは `bus_version` を進め、同一isolateは即時無効化。別isolateも次回取得時にversion照合（1行読み）で不一致なら再構築する。**鮮度上限: 書き込み起因は次回status取得時（version照合1行）、時刻依存（stale/expired等）はcache TTL 60秒、UIはversion確認5秒＋最大間隔60秒の安全網。**
 - `/api/poll`・`/api/signal` のクエリ数は不変（signalの `next_escalation_at` は既存未読行から算出、追加クエリ0）。行読み取り概算表の詳細は `test/d1-read-reduction.test.ts`。
 
 ### 設定（任意env）
 
-- `SNAPSHOT_CACHE_MS`（既定15000、0で無効）
+- `SNAPSHOT_CACHE_MS`（既定60000、0で無効）
 - `OWNER_NOTIFY_MIN_INTERVAL_MS`（既定300000=5分）、`OWNER_NOTIFY_IDLE_INTERVAL_MS`（既定900000=15分）
 - hook: `--heartbeat-interval` / `MUSE_HEARTBEAT_INTERVAL`（既定60秒）
 

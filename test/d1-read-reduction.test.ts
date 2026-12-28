@@ -247,6 +247,49 @@ describe('D1 read reduction: /api/status bounded row reads', () => {
     expect(env.SNAPSHOT_CACHE_MS).toBe('20000');
   });
 
+  it('working inventory shares the snapshot cache; an owner write is fresh despite the 60s TTL', async () => {
+    const { raw, call, counters } = await makeBus({ SNAPSHOT_CACHE_MS: '60000' });
+    for (let i = 0; i < 20; i++) {
+      insertMessage(raw, {
+        id: `msg_working_task_${i}`,
+        type: 'task',
+        task_status: 'doing',
+        assignee_id: 'muse-oppo',
+      });
+    }
+
+    resetCounters(counters);
+    let res = await call('GET', '/api/status', 'owner');
+    expect(res.status).toBe(200);
+    expect(res.json!.working_inventory).toHaveLength(20);
+    const firstRows = counters.rows;
+
+    // Second poll: snapshot AND working inventory are cache hits, so the
+    // 20-row open-task join is not re-read.
+    resetCounters(counters);
+    res = await call('GET', '/api/status', 'owner');
+    expect(res.status).toBe(200);
+    expect(res.json!.working_inventory).toHaveLength(20);
+    expect(counters.rows).toBeLessThan(firstRows - 10);
+
+    // Owner action (task create) bumps bus_version + invalidates locally:
+    // the next status is fresh immediately, not after the 60s TTL.
+    const posted = await call('POST', '/api/messages', 'owner', {
+      channel_id: 'general',
+      type: 'task',
+      body: 'fresh working task',
+      assignee_id: 'muse-oppo',
+      task_status: 'todo',
+      idempotency_key: 'fresh-working-1',
+    });
+    expect(posted.status).toBe(201);
+    res = await call('GET', '/api/status', 'owner');
+    expect(res.status).toBe(200);
+    expect(
+      res.json!.working_inventory.some((w: any) => w.message_id === posted.json!.message.id),
+    ).toBe(true);
+  });
+
   it('/api/status/version is owner-only, cheap, bumped by writes, not by heartbeats', async () => {
     const { call, counters } = await makeBus();
     const denied = await call('GET', '/api/status/version', 'muse-mac');
