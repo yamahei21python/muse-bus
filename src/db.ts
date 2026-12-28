@@ -1898,7 +1898,7 @@ export interface WorkingInventoryItem {
   stale: boolean;
 }
 
-export async function getWorkingInventory(db: D1Database, nowMs: number): Promise<WorkingInventoryItem[]> {
+async function buildWorkingInventory(db: D1Database, nowMs: number): Promise<WorkingInventoryItem[]> {
   const taskRows = await db
     .prepare(
       `SELECT m.id, m.seq, m.channel_id, m.assignee_id, m.task_status, m.created_at,
@@ -2099,15 +2099,20 @@ export async function bumpBusVersion(db: D1Database, now: string): Promise<void>
 
 // Short-lived in-isolate snapshot cache. Multiple owner tabs/devices, cron
 // scans and post-triggered notifications share one control-tower build.
-// Freshness upper bound: TTL (default 15s) per isolate; writes invalidate the
-// local isolate immediately and cross-isolate staleness is still <= TTL.
-const SNAPSHOT_CACHE_DEFAULT_MS = 15_000;
+// Write freshness is not TTL-bound: a mutating request invalidates the local
+// isolate immediately and bumps bus_version, so another isolate's next read
+// sees a version mismatch and rebuilds (owner actions are fresh right away).
+// The TTL (default 60s) only bounds time-derived lag (stale/expired flags;
+// the stale threshold is 30min), so it can sit at the UI's 60s safety-poll
+// interval instead of expiring between polls.
+const SNAPSHOT_CACHE_DEFAULT_MS = 60_000;
 let snapshotCacheTtlMs =
   typeof (globalThis as { process?: { env?: Record<string, string | undefined> } }).process !== 'undefined' &&
   (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.VITEST
     ? 0
     : SNAPSHOT_CACHE_DEFAULT_MS;
 let snapshotCache: { snapshot: ControlTowerSnapshot; version: number; expiresAt: number } | null = null;
+let workingInventoryCache: { items: WorkingInventoryItem[]; version: number; expiresAt: number } | null = null;
 
 export function configureControlTowerCache(raw?: string | null): void {
   if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
@@ -2121,11 +2126,15 @@ export function configureControlTowerCache(raw?: string | null): void {
       !!(globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.VITEST;
     snapshotCacheTtlMs = isVitest ? 0 : SNAPSHOT_CACHE_DEFAULT_MS;
   }
-  if (snapshotCacheTtlMs <= 0) snapshotCache = null;
+  if (snapshotCacheTtlMs <= 0) {
+    snapshotCache = null;
+    workingInventoryCache = null;
+  }
 }
 
 export function invalidateControlTowerCache(): void {
   snapshotCache = null;
+  workingInventoryCache = null;
 }
 
 export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Promise<ControlTowerSnapshot> {
@@ -2145,6 +2154,29 @@ export async function getControlTowerSnapshot(db: D1Database, nowMs: number): Pr
     snapshotCache = { snapshot, version: liveVersion, expiresAt: wallMs + snapshotCacheTtlMs };
   }
   return snapshot;
+}
+
+// Same cache discipline as the control-tower snapshot: /api/status used to
+// rebuild the working inventory (open-task join, LIMIT 300) on every poll
+// even when the snapshot itself was a cache hit. Version-checked, so task /
+// ack writes (which bump bus_version) are visible on the next read; only
+// age_ms/stale may lag by up to the TTL.
+export async function getWorkingInventory(db: D1Database, nowMs: number): Promise<WorkingInventoryItem[]> {
+  const wallMs = Date.now();
+  const liveVersion = await getBusVersion(db);
+  if (
+    snapshotCacheTtlMs > 0 &&
+    workingInventoryCache &&
+    wallMs < workingInventoryCache.expiresAt &&
+    workingInventoryCache.version === liveVersion
+  ) {
+    return workingInventoryCache.items;
+  }
+  const items = await buildWorkingInventory(db, nowMs);
+  if (snapshotCacheTtlMs > 0) {
+    workingInventoryCache = { items, version: liveVersion, expiresAt: wallMs + snapshotCacheTtlMs };
+  }
+  return items;
 }
 
 async function buildControlTowerSnapshot(db: D1Database, nowMs: number): Promise<ControlTowerSnapshot> {
