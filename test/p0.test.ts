@@ -36,9 +36,17 @@ describe('ask validation', () => {
     expect(missing.ok).toBe(false);
     if (!missing.ok) expect(missing.errors).toContain('ask_options_required');
 
-    const bad = validateMessageInput(base({ meta: { options: ['A', 'B'] }, assignee_id: 'muse-mac' }));
-    expect(bad.ok).toBe(false);
-    if (!bad.ok) expect(bad.errors).toContain('ask_assignee_is_owner');
+    // Agent ask: assignee is an agent, options optional (immediate wake).
+    const agentAsk = validateMessageInput(base({ body: 'guide依頼 mode=guide', assignee_id: 'muse-mac' }));
+    expect(agentAsk.ok).toBe(true);
+    if (agentAsk.ok) {
+      expect(agentAsk.value.assignee_id).toBe('muse-mac');
+      expect(agentAsk.value.meta.options).toBeUndefined();
+    }
+    const agentAskBadOpts = validateMessageInput(
+      base({ assignee_id: 'muse-mac', meta: { options: ['only'] } }),
+    );
+    expect(agentAskBadOpts.ok).toBe(false);
 
     const ok = validateMessageInput(
       base({

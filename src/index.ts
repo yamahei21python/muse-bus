@@ -2232,9 +2232,34 @@ async function createMessageRoute(request: Request, env: Env, auth: Auth): Promi
   }
   const message = db.serializeMessage(result.row, []);
   await publish(env, result.row.channel_id, { kind: 'message', message });
+  // Agent ask answered by the assignee replying in the thread: close it so
+  // it does not stay pending forever (owner asks use the answer endpoint).
+  if (threadRoot && auth.kind === 'agent') {
+    for (const candidateId of new Set([input.thread_id, threadRoot])) {
+      if (!candidateId) continue;
+      const candidate = await db.getMessage(env.DB, candidateId);
+      if (
+        candidate &&
+        db.isAskRow(candidate) &&
+        (candidate.ask_status ?? 'pending') === 'pending' &&
+        candidate.assignee_id === auth.actor
+      ) {
+        await db.answerAsk(env.DB, {
+          id: candidate.id,
+          answer: bodyText.slice(0, 500),
+          by: auth.actor,
+          at: now,
+          idempotencyKey: null,
+        });
+        await publishMessageUpdate(env, candidate.id);
+      }
+    }
+  }
   if (
     notify.deliveryConfigured(env) &&
-    (input.type === 'approval_request' || input.type === 'ask' || (input.type === 'discuss' && input.assignee_id === 'owner'))
+    (input.type === 'approval_request' ||
+      (input.type === 'ask' && input.assignee_id === 'owner') ||
+      (input.type === 'discuss' && input.assignee_id === 'owner'))
   ) {
     try {
       await notify.maybeNotifyOwner(env, Date.now());

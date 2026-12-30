@@ -252,8 +252,11 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
     assignee_id = 'owner';
   }
   if (type === 'ask') {
-    if (assignee_id && assignee_id !== 'owner') errors.push('ask_assignee_is_owner');
-    assignee_id = 'owner';
+    // Owner ask (no assignee or assignee=owner) is a question with options
+    // for the owner. Agent ask (assignee=<agent>) is an immediate-wake
+    // question to that agent; options are optional there (2026-12-30,
+    // guide requests from OPPOMuse to MacMuse).
+    if (!assignee_id) assignee_id = 'owner';
   }
   if (type === 'decision') {
     if (assignee_id) errors.push('decision_has_no_assignee');
@@ -309,9 +312,12 @@ export function validateMessageInput(raw: unknown): ValidationResult<NormalizedM
   }
   const askOptionsOut = type === 'ask' ? validateAskOptions(meta.options) : null;
   if (type === 'ask') {
+    const optionsRequired = assignee_id === 'owner';
     if (!askOptionsOut || !askOptionsOut.ok) {
-      const errs = askOptionsOut && !askOptionsOut.ok ? askOptionsOut.errors : ['ask_options_required'];
-      errors.push(...errs);
+      if (optionsRequired || meta.options !== undefined) {
+        const errs = askOptionsOut && !askOptionsOut.ok ? askOptionsOut.errors : ['ask_options_required'];
+        errors.push(...errs);
+      }
     } else {
       meta.options = askOptionsOut.value;
     }

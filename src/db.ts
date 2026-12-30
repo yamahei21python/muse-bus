@@ -2399,7 +2399,9 @@ async function buildControlTowerSnapshot(db: D1Database, nowMs: number): Promise
       continue;
     }
 
-    if (isAskRow(m) && (m.ask_status ?? 'pending') === 'pending') {
+    // Owner needs only: agent asks are answered by the assignee agent in
+    // the thread and never wait on the owner.
+    if (isAskRow(m) && (m.ask_status ?? 'pending') === 'pending' && (!m.assignee_id || m.assignee_id === 'owner')) {
       const key = `ask:${m.id}`;
       if (resolutions.has(key)) continue;
       const opts = Array.isArray(meta.options)
